@@ -43,3 +43,10 @@ artifacts/
 .vscode/
 .idea/
 .DS_Store
+
+# Local experimental scratch / editor backups
+*.bak
+*.bak_*
+*.bak-*
+/bench_*
+/dump_*
