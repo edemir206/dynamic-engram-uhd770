@@ -8,7 +8,7 @@
 > **[dynamic-engram-engine](https://github.com/marcin-titkin/dynamic-engram-engine)** project by
 > **Teitekaien / marcin-titkin** (Apache-2.0). The original runtime, kernels, architecture, CLI and
 > Intel N100 optimization work are theirs. This edition is maintained by
-> **Edemir Santos de Paula ([edemir206](https://github.com/edemir206))** and adds the UHD 770 deployment
+> **[edemir206](https://github.com/edemir206)** and adds the UHD 770 deployment
 > profile, OpenAI/Anthropic API, Open WebUI integration, persistent prompt-prefix cache, thinking levels,
 > tool calling, 128K-context support and additional validation/benchmarks. See [NOTICE](NOTICE).
 
@@ -506,5 +506,5 @@ Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) and [
 
 Original work: **dynamic-engram-engine** by Teitekaien / marcin-titkin
 ([upstream](https://github.com/marcin-titkin/dynamic-engram-engine)), base commit `99b5f59`
-(`v1.0.4-sieve1024-pleq4-7-g99b5f59`). This derivative repository is maintained by Edemir Santos de Paula
-([edemir206](https://github.com/edemir206)).
+(`v1.0.4-sieve1024-pleq4-7-g99b5f59`). This derivative repository is maintained by
+[edemir206](https://github.com/edemir206).

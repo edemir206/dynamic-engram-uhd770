@@ -12,7 +12,7 @@ The original runtime, kernels, architecture, CLI and Intel N100 optimization
 work are the work of the upstream authors. This repository retains the
 Apache-2.0 license and adds derivative work maintained by:
 
-  Edemir Santos de Paula (edemir206)
+  edemir206
   https://github.com/edemir206
 
 Additions in this repository include the OpenAI/Anthropic-compatible HTTP API,
