@@ -350,7 +350,7 @@ public:
         io = std::make_unique<DeltaIoEngine>(direct_fd, 16);
         rx_bufs.clear();
         rx_bufs.reserve(MAX_BATCH);
-        for (int i = 0; i < MAX_BATCH; ++i) rx_bufs.emplace_back(USER_ENGRAM_SECTOR, false);
+        for (int i = 0; i < MAX_BATCH; ++i) rx_bufs.emplace_back(USER_ENGRAM_SECTOR, false, USER_ENGRAM_SECTOR);
         reqs_scratch_.reserve(MAX_BATCH);
         loaded = true;
         return true;

@@ -156,7 +156,7 @@ public:
         rx_bufs.clear();
         rx_bufs.reserve(static_cast<std::size_t>(n_heads * MAX_BATCH));
         // 8 KiB per head x MAX_BATCH tokens covers any unaligned row straddling two 4 KiB sectors
-        for (int h = 0; h < n_heads * MAX_BATCH; ++h) rx_bufs.emplace_back(SECTOR_SZ * 2ULL, false);
+        for (int h = 0; h < n_heads * MAX_BATCH; ++h) rx_bufs.emplace_back(SECTOR_SZ * 2ULL, false, SECTOR_SZ);
         reqs_scratch.reserve(static_cast<std::size_t>(n_heads * MAX_BATCH));
         return true;
     }
@@ -307,6 +307,79 @@ inline void qwen4_hc_mix(
             acc += xn[c * n_embd + d] * q4_sigmoid(gate[c * n_embd + d]);
         }
         out_mixed[d] = acc * inv_hc;
+    }
+}
+
+// Batched BF16 head Hyper-Connections mixer (output_hc_down/up are BF16 type 30).
+// Reads each BF16 weight row once for all B tokens, preserving per-token FMA order.
+inline void qwen4_hc_mix_bf16_batch(
+    const float * const *res_hc_b, int B,
+    const float *w_norm, const uint8_t *w_down, const uint8_t *w_up,
+    int n_embd, int hc, int hc_lr, float eps,
+    float * const *out_mixed_b, int num_threads) {
+    assert(B >= 1 && B <= 8 && hc * n_embd <= 8192 && hc_lr <= 512 && (n_embd % 8) == 0);
+    const int hc_dim = hc * n_embd;
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    thread_local std::vector<float> xn, lo;
+    const std::size_t need_xn = static_cast<std::size_t>(B) * static_cast<std::size_t>(hc_dim);
+    const std::size_t need_lo = static_cast<std::size_t>(B) * static_cast<std::size_t>(hc_lr);
+    if (xn.size() < need_xn) xn.resize(need_xn);
+    if (lo.size() < need_lo) lo.resize(need_lo);
+    float *xn_p = xn.data(), *lo_p = lo.data();
+    const std::size_t rb_dn = static_cast<std::size_t>(hc_dim) * 2ULL; // BF16
+    const std::size_t rb_up = static_cast<std::size_t>(hc_lr)  * 2ULL;
+
+    #pragma omp parallel num_threads(num_threads) if (num_threads > 1)
+    {
+        #pragma omp for schedule(static)
+        for (int idx = 0; idx < B * hc; ++idx) {
+            const int b = idx / hc, c = idx % hc;
+            const int off = c * n_embd;
+            q4_rms_norm_vec(res_hc_b[b] + off, w_norm + off,
+                            xn_p + static_cast<std::size_t>(b) * static_cast<std::size_t>(hc_dim) + off,
+                            n_embd, eps);
+        }
+        #pragma omp for schedule(static)
+        for (int m = 0; m < hc_lr; ++m) {
+            const auto *p = reinterpret_cast<const uint16_t *>(w_down + static_cast<std::size_t>(m) * rb_dn);
+            __m256 acc[8];
+            for (int b = 0; b < B; ++b) acc[b] = _mm256_setzero_ps();
+            for (int k = 0; k < hc_dim; k += 8) {
+                const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + k));
+                const __m256 w = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
+                for (int b = 0; b < B; ++b) {
+                    const float *xb = xn_p + static_cast<std::size_t>(b) * static_cast<std::size_t>(hc_dim);
+                    acc[b] = _mm256_fmadd_ps(w, _mm256_loadu_ps(xb + k), acc[b]);
+                }
+            }
+            for (int b = 0; b < B; ++b) {
+                lo_p[static_cast<std::size_t>(b) * static_cast<std::size_t>(hc_lr) + m] =
+                    q4_silu(hsum256_ps_qk(acc[b]) * inv_hc);
+            }
+        }
+        #pragma omp for schedule(static)
+        for (int d = 0; d < n_embd; ++d) {
+            float out[8] = {};
+            for (int c = 0; c < hc; ++c) {
+                const int row = c * n_embd + d;
+                const auto *p = reinterpret_cast<const uint16_t *>(w_up + static_cast<std::size_t>(row) * rb_up);
+                __m256 acc[8];
+                for (int b = 0; b < B; ++b) acc[b] = _mm256_setzero_ps();
+                for (int k = 0; k < hc_lr; k += 8) {
+                    const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + k));
+                    const __m256 w = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
+                    for (int b = 0; b < B; ++b) {
+                        const float *lb = lo_p + static_cast<std::size_t>(b) * static_cast<std::size_t>(hc_lr);
+                        acc[b] = _mm256_fmadd_ps(w, _mm256_loadu_ps(lb + k), acc[b]);
+                    }
+                }
+                for (int b = 0; b < B; ++b) {
+                    const float xv = xn_p[static_cast<std::size_t>(b) * static_cast<std::size_t>(hc_dim) + static_cast<std::size_t>(row)];
+                    out[b] += xv * q4_sigmoid(hsum256_ps_qk(acc[b]));
+                }
+            }
+            for (int b = 0; b < B; ++b) out_mixed_b[b][d] = out[b] * inv_hc;
+        }
     }
 }
 
@@ -575,6 +648,127 @@ inline void q4_dot_unpacked_vnni_dispatch(
     q4_dot_unpacked_vnni_xB<1>(wd, q_unp, xq_base, nb, b0, out_b);
 }
 
+inline void q4_0_unpack_row(const uint8_t *row_src, int nb, float *wd_out, uint8_t *q_out) noexcept;
+
+// Multi-row Q4_0 x Q8_0 unpacked VNNI dot: load each token's Q8_0 activation stream once
+// and reuse it across NR weight rows, cutting L1/L2 activation traffic by NR while preserving
+// each row's exact block-pair accumulation and bias order.
+template <int NR, int NBMAX>
+inline void q4_dot_unpacked_vnni_multirow_1tok(
+    const float (*__restrict__ wd)[NBMAX], const uint8_t (*__restrict__ q_unp)[NBMAX * 32],
+    const BlockQ8_0 *__restrict__ xq_base, int nb, int b, float *__restrict__ out_r) noexcept {
+    static_assert(NR >= 2 && NR <= 4, "NR must be 2..4");
+    const __m256i zero = _mm256_setzero_si256();
+    __m256 acc0[NR], acc1[NR];
+    float bias[NR];
+    for (int r = 0; r < NR; ++r) { acc0[r] = _mm256_setzero_ps(); acc1[r] = _mm256_setzero_ps(); bias[r] = 0.0f; }
+    const BlockQ8_0 *xj = xq_base + static_cast<std::size_t>(b) * static_cast<std::size_t>(nb);
+    int blk = 0;
+    for (; blk + 1 < nb; blk += 2) {
+        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xj[blk].qs));
+        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xj[blk + 1].qs));
+        const float xd0 = xj[blk].d, xd1 = xj[blk + 1].d;
+        const float xb0 = xj[blk].bias_q4, xb1 = xj[blk + 1].bias_q4;
+        #pragma GCC unroll 4
+        for (int r = 0; r < NR; ++r) {
+            const __m256i q0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q_unp[r] + static_cast<std::size_t>(blk) * 32ULL));
+            const __m256i q1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q_unp[r] + static_cast<std::size_t>(blk + 1) * 32ULL));
+            const __m256i p0 = _mm256_dpbusd_epi32(zero, q0, x0);
+            const __m256i p1 = _mm256_dpbusd_epi32(zero, q1, x1);
+            const float w0 = wd[r][blk], w1 = wd[r][blk + 1];
+            acc0[r] = _mm256_fmadd_ps(_mm256_set1_ps(w0 * xd0), _mm256_cvtepi32_ps(p0), acc0[r]);
+            acc1[r] = _mm256_fmadd_ps(_mm256_set1_ps(w1 * xd1), _mm256_cvtepi32_ps(p1), acc1[r]);
+            bias[r] += w0 * xb0 + w1 * xb1;
+        }
+    }
+    if (blk < nb) {
+        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xj[blk].qs));
+        const float xd0 = xj[blk].d, xb0 = xj[blk].bias_q4;
+        for (int r = 0; r < NR; ++r) {
+            const __m256i q0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q_unp[r] + static_cast<std::size_t>(blk) * 32ULL));
+            const __m256i p0 = _mm256_dpbusd_epi32(zero, q0, x0);
+            acc0[r] = _mm256_fmadd_ps(_mm256_set1_ps(wd[r][blk] * xd0), _mm256_cvtepi32_ps(p0), acc0[r]);
+            bias[r] += wd[r][blk] * xb0;
+        }
+    }
+    for (int r = 0; r < NR; ++r) out_r[r] = hsum256_ps_qk(_mm256_add_ps(acc0[r], acc1[r])) + bias[r];
+}
+
+template <int NR>
+inline void qwen4_hc_prefill_stage1_mr(
+    const uint8_t *wd_ptr, int M_dn, int nb_dn, std::size_t rb_dn, int B,
+    const BlockQ8_0 *xq_dn_p, float *li_p) {
+    #pragma omp for schedule(static)
+    for (int m0 = 0; m0 < M_dn; m0 += NR) {
+        const int nr = std::min(NR, M_dn - m0);
+        alignas(32) float   wd[NR][256];
+        alignas(32) uint8_t q[NR][8192];
+        for (int r = 0; r < nr; ++r) {
+            q4_0_unpack_row(wd_ptr + static_cast<std::size_t>(m0 + r) * rb_dn, nb_dn, wd[r], q[r]);
+        }
+        if (nr == NR) {
+            for (int b = 0; b < B; ++b) {
+                float tmp[NR];
+                q4_dot_unpacked_vnni_multirow_1tok<NR, 256>(wd, q, xq_dn_p, nb_dn, b, tmp);
+                for (int r = 0; r < NR; ++r)
+                    li_p[static_cast<std::size_t>(b) * static_cast<std::size_t>(M_dn) + m0 + r] = tmp[r];
+            }
+        } else {
+            for (int r = 0; r < nr; ++r) {
+                for (int b = 0; b < B; ++b) {
+                    float tmp[1];
+                    q4_dot_unpacked_vnni_dispatch(wd[r], q[r], xq_dn_p, nb_dn, b, 1, tmp);
+                    li_p[static_cast<std::size_t>(b) * static_cast<std::size_t>(M_dn) + m0 + r] = tmp[0];
+                }
+            }
+        }
+    }
+}
+
+inline void q4_0_unpack_row(const uint8_t *__restrict__ row_src, int nb, float *__restrict__ wd_out, uint8_t *__restrict__ q_out) noexcept {
+    const __m128i mask_0f = _mm_set1_epi8(0x0F);
+    for (int blk = 0; blk < nb; ++blk) {
+        const uint8_t *bp = row_src + static_cast<std::size_t>(blk) * Q4_0_BLOCK_BYTES;
+        uint16_t d16 = 0;
+        std::memcpy(&d16, bp, 2);
+        wd_out[blk] = _cvtsh_ss(d16);
+        const __m128i r = _mm_loadu_si128(reinterpret_cast<const __m128i *>(bp + 2));
+        const __m256i q = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(r, 4), mask_0f),
+            _mm_and_si128(r, mask_0f));
+        _mm256_store_si256(reinterpret_cast<__m256i *>(q_out + static_cast<std::size_t>(blk) * 32ULL), q);
+    }
+}
+
+// Unpack each Q4_0 weight row once and dot it against N streams (N multiple of 4) — bit-exact with
+// repeated vec_dot_q4_0_q8_0_vnni_xB<4> calls on every 4-stream group (saves Bx weight reads in MTP).
+inline void gemm_q4_0_vnni_multi_streams(
+    const uint8_t *w_base, int M, int K,
+    const float * const *xs, int N, float * const *ys, int num_threads) {
+    const int nb = K / 32;
+    assert(N > 0 && (N % 4) == 0 && N <= 16 && nb <= 256);
+    const std::size_t row_bytes = static_cast<std::size_t>(nb) * Q4_0_BLOCK_BYTES;
+    thread_local std::vector<BlockQ8_0> xqb;
+    if (static_cast<int>(xqb.size()) < N * nb) xqb.resize(static_cast<std::size_t>(N) * static_cast<std::size_t>(nb));
+    for (int v = 0; v < N; ++v) quantize_row_q8_0_fast(xs[v], xqb.data() + static_cast<std::size_t>(v) * nb, K);
+    const BlockQ8_0 *xq = xqb.data();
+
+    #pragma omp parallel num_threads(num_threads) if (num_threads > 1 && M >= 16)
+    {
+        alignas(32) float wd_row[256];
+        alignas(32) uint8_t q_row[8192];
+        #pragma omp for schedule(static)
+        for (int m = 0; m < M; ++m) {
+            q4_0_unpack_row(w_base + static_cast<std::size_t>(m) * row_bytes, nb, wd_row, q_row);
+            for (int v0 = 0; v0 < N; v0 += 4) {
+                float tmp[4];
+                q4_dot_unpacked_vnni_xB<4>(wd_row, q_row, xq, nb, v0, tmp);
+                for (int j = 0; j < 4; ++j) ys[v0 + j][m] = tmp[j];
+            }
+        }
+    }
+}
+
 // Wave 8A: Full-Chunk Q4_0 AVX-VNNI Hyper-Connections Prefill (B up to 256).
 // Reads w_down_inject and w_up from DDR4 ONCE per chunk (16x less DDR4 traffic than 16x B=4!)
 // and unpacks each Q4_0 weight row ONCE in L1D across all B tokens.
@@ -607,6 +801,8 @@ inline void qwen4_hc_mix_q4_0_prefill(
     thread_local std::vector<float>     li;
     thread_local std::vector<BlockQ8_0> xq_dn;
     thread_local std::vector<BlockQ8_0> xq_up;
+    thread_local std::vector<float>     stage3_acc;
+    thread_local std::vector<float>     stage3_gbuf;
     const std::size_t need_xn = static_cast<std::size_t>(B) * static_cast<std::size_t>(hc_dim);
     const std::size_t need_li = static_cast<std::size_t>(B) * static_cast<std::size_t>(M_dn);
     const std::size_t need_dn = static_cast<std::size_t>(B) * static_cast<std::size_t>(nb_dn);
@@ -648,20 +844,9 @@ inline void qwen4_hc_mix_q4_0_prefill(
         }
 
         // Stage 1: Down + inject projection — each Q4_0 weight row read & unpacked ONCE in L1D for all B tokens!
-        #pragma omp for schedule(static)
-        for (int m = 0; m < M_dn; ++m) {
-            alignas(32) float   wd_row[256];
-            alignas(32) uint8_t q_row[8192];
-            unpack_q4_row(wd_ptr + static_cast<std::size_t>(m) * rb_dn, nb_dn, wd_row, q_row);
-            for (int b0 = 0; b0 < B; b0 += 4) {
-                const int nb_tok = std::min(4, B - b0);
-                float tmp[4];
-                q4_dot_unpacked_vnni_dispatch(wd_row, q_row, xq_dn_p, nb_dn, b0, nb_tok, tmp);
-                for (int j = 0; j < nb_tok; ++j) {
-                    li_p[static_cast<std::size_t>(b0 + j) * static_cast<std::size_t>(M_dn) + m] = tmp[j];
-                }
-            }
-        }
+        // Multi-row activation reuse: 2 rows at B<64 (better balance on M=260) / 4 rows for large chunks.
+        if (B >= 64) qwen4_hc_prefill_stage1_mr<4>(wd_ptr, M_dn, nb_dn, rb_dn, B, xq_dn_p, li_p);
+        else         qwen4_hc_prefill_stage1_mr<2>(wd_ptr, M_dn, nb_dn, rb_dn, B, xq_dn_p, li_p);
 
         // Stage 2: Parallel SiLU + inject scaling + low-rank Q8_0 quantize across B tokens
         #pragma omp for schedule(static)
@@ -677,18 +862,33 @@ inline void qwen4_hc_mix_q4_0_prefill(
         }
 
         // Stage 3: 64-d Tiled Linear-Stream w_up — each Q4_0 weight row read & unpacked ONCE in L1D for all B tokens!
-        std::vector<float> acc(static_cast<std::size_t>(B) * 64ULL);
-        std::vector<float> gbuf(static_cast<std::size_t>(B) * 64ULL);
+        const std::size_t stage3_need = static_cast<std::size_t>(B) * 64ULL;
+        if (stage3_acc.size() < stage3_need) stage3_acc.resize(stage3_need);
+        if (stage3_gbuf.size() < stage3_need) stage3_gbuf.resize(stage3_need);
+        float *acc_p = stage3_acc.data();
+        float *gbuf_p = stage3_gbuf.data();
         #pragma omp for schedule(static)
         for (int ti = 0; ti < n_tiles; ++ti) {
             const int d0 = ti * 64;
             const int dl = std::min(64, n_embd - d0);
-            std::fill(acc.begin(), acc.end(), 0.0f);
+            std::fill(acc_p, acc_p + stage3_need, 0.0f);
 
             for (int c = 0; c < hc; ++c) {
                 const int row_base = c * n_embd + d0;
                 const uint8_t *w_row = w_up + static_cast<std::size_t>(row_base) * rb_up;
-                for (int i = 0; i < dl; ++i) {
+                int i = 0;
+                for (; i + 4 <= dl; i += 4) {
+                    alignas(32) float   wd[4][16];
+                    alignas(32) uint8_t q[4][512];
+                    for (int r = 0; r < 4; ++r)
+                        q4_0_unpack_row(w_row + static_cast<std::size_t>(i + r) * rb_up, nb_up, wd[r], q[r]);
+                    for (int b = 0; b < B; ++b) {
+                        float g[4];
+                        q4_dot_unpacked_vnni_multirow_1tok<4, 16>(wd, q, xq_up_p, nb_up, b, g);
+                        for (int r = 0; r < 4; ++r) gbuf_p[static_cast<std::size_t>(b) * 64ULL + i + r] = g[r];
+                    }
+                }
+                for (; i < dl; ++i) {
                     alignas(32) float   wd_row[16];
                     alignas(32) uint8_t q_row[512];
                     unpack_q4_row(w_row + static_cast<std::size_t>(i) * rb_up, nb_up, wd_row, q_row);
@@ -696,13 +896,13 @@ inline void qwen4_hc_mix_q4_0_prefill(
                         const int nb_tok = std::min(4, B - b0);
                         float g[4];
                         q4_dot_unpacked_vnni_dispatch(wd_row, q_row, xq_up_p, nb_up, b0, nb_tok, g);
-                        for (int j = 0; j < nb_tok; ++j) gbuf[static_cast<std::size_t>(b0 + j) * 64ULL + i] = g[j];
+                        for (int j = 0; j < nb_tok; ++j) gbuf_p[static_cast<std::size_t>(b0 + j) * 64ULL + i] = g[j];
                     }
                 }
                 for (int b = 0; b < B; ++b) {
                     const float *xrow = xn_p + static_cast<std::size_t>(b) * static_cast<std::size_t>(hc_dim) + row_base;
-                    const float *gb   = gbuf.data() + static_cast<std::size_t>(b) * 64ULL;
-                    float       *ab   = acc.data()  + static_cast<std::size_t>(b) * 64ULL;
+                    const float *gb   = gbuf_p + static_cast<std::size_t>(b) * 64ULL;
+                    float       *ab   = acc_p  + static_cast<std::size_t>(b) * 64ULL;
                     int i = 0;
                     for (; i + 8 <= dl; i += 8) {
                         const __m256 sig = q4_sigmoid_avx2(_mm256_loadu_ps(gb + i));
@@ -715,7 +915,7 @@ inline void qwen4_hc_mix_q4_0_prefill(
             }
             for (int b = 0; b < B; ++b) {
                 float       *dst = out_mixed_flat + static_cast<std::size_t>(b) * static_cast<std::size_t>(n_embd) + d0;
-                const float *ab  = acc.data() + static_cast<std::size_t>(b) * 64ULL;
+                const float *ab  = acc_p + static_cast<std::size_t>(b) * 64ULL;
                 int i = 0;
                 for (; i + 8 <= dl; i += 8) {
                     _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_loadu_ps(ab + i), vinv_hc));
@@ -1070,6 +1270,81 @@ inline void q4_fmadd_i8_to_f32(float w, const int8_t *v_q, uint16_t v_scale_f16,
         const __m256 v1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(raw, 8)));
         _mm256_storeu_ps(out + d,     _mm256_fmadd_ps(vw, v0, _mm256_loadu_ps(out + d)));
         _mm256_storeu_ps(out + d + 8, _mm256_fmadd_ps(vw, v1, _mm256_loadu_ps(out + d + 8)));
+    }
+}
+
+// Four GQA query heads sharing one INT8 KV head: load/convert each K/V vector once for
+// the 4 heads while preserving each head's exact FMA order (bit-identical to running
+// q4_dot_f32_i8 + q4_fmadd_i8_to_f32 per head), including sigmoid output gating.
+inline void qwen4_qsa_f32_i8_gqa4(
+    const float * const *qhs, const float * const *ghs,
+    const int8_t *kc, const uint16_t *ks,
+    const int8_t *vc, const uint16_t *vs,
+    int kvh, int n_kv_h, int D, float attn_scale,
+    const int *sel_pos, int n_att, int dense_off,
+    float * const *ohs) noexcept {
+    // QSA selects QSA_TOP_K=2048 pooled tokens plus up to QSA_KPOOL-1 tail
+    // tokens (max 2051), so leave headroom for the full selected set.
+    constexpr int MAX_SC = 2056;
+    assert(D == 256 && n_att <= MAX_SC);
+    alignas(32) float sc[4][MAX_SC];
+    alignas(32) float out4[4][256] = {};
+    for (int idx = 0; idx < n_att; ++idx) {
+        const int t = sel_pos ? sel_pos[idx] : (dense_off + idx);
+        const std::size_t hs = static_cast<std::size_t>(t) * static_cast<std::size_t>(n_kv_h) + static_cast<std::size_t>(kvh);
+        const int8_t *kp = kc + hs * static_cast<std::size_t>(D);
+        const float ksc = _cvtsh_ss(ks[hs]);
+        __m256 a0[4], a1[4];
+        for (int gg = 0; gg < 4; ++gg) { a0[gg] = _mm256_setzero_ps(); a1[gg] = _mm256_setzero_ps(); }
+        for (int d = 0; d < D; d += 16) {
+            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i *>(kp + d));
+            const __m256 k0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(raw));
+            const __m256 k1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(raw, 8)));
+            for (int gg = 0; gg < 4; ++gg) {
+                a0[gg] = _mm256_fmadd_ps(_mm256_loadu_ps(qhs[gg] + d),     k0, a0[gg]);
+                a1[gg] = _mm256_fmadd_ps(_mm256_loadu_ps(qhs[gg] + d + 8), k1, a1[gg]);
+            }
+        }
+        for (int gg = 0; gg < 4; ++gg)
+            sc[gg][idx] = hsum256_ps_qk(_mm256_add_ps(a0[gg], a1[gg])) * ksc * attn_scale;
+    }
+    alignas(32) float inv_e[4];
+    for (int gg = 0; gg < 4; ++gg) {
+        float ms_v = -1e30f;
+        for (int idx = 0; idx < n_att; ++idx)
+            if (sc[gg][idx] > ms_v) ms_v = sc[gg][idx];
+        float se = 0.0f;
+        for (int idx = 0; idx < n_att; ++idx) {
+            sc[gg][idx] = std::exp(sc[gg][idx] - ms_v);
+            se += sc[gg][idx];
+        }
+        inv_e[gg] = 1.0f / se;
+    }
+    for (int idx = 0; idx < n_att; ++idx) {
+        const int t = sel_pos ? sel_pos[idx] : (dense_off + idx);
+        const std::size_t hs = static_cast<std::size_t>(t) * static_cast<std::size_t>(n_kv_h) + static_cast<std::size_t>(kvh);
+        const int8_t *vp = vc + hs * static_cast<std::size_t>(D);
+        const float vsc = _cvtsh_ss(vs[hs]);
+        float w[4];
+        for (int gg = 0; gg < 4; ++gg) w[gg] = (sc[gg][idx] * inv_e[gg]) * vsc;
+        for (int d = 0; d < D; d += 16) {
+            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i *>(vp + d));
+            const __m256 v0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(raw));
+            const __m256 v1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(raw, 8)));
+            for (int gg = 0; gg < 4; ++gg) {
+                const __m256 vw = _mm256_set1_ps(w[gg]);
+                _mm256_store_ps(out4[gg] + d,     _mm256_fmadd_ps(vw, v0, _mm256_load_ps(out4[gg] + d)));
+                _mm256_store_ps(out4[gg] + d + 8, _mm256_fmadd_ps(vw, v1, _mm256_load_ps(out4[gg] + d + 8)));
+            }
+        }
+    }
+    for (int gg = 0; gg < 4; ++gg) {
+        float *oh = ohs[gg];
+        const float *gh = ghs[gg];
+        for (int d = 0; d < D; d += 8) {
+            _mm256_storeu_ps(oh + d, _mm256_mul_ps(_mm256_load_ps(out4[gg] + d),
+                                                  q4_sigmoid_avx2(_mm256_loadu_ps(gh + d))));
+        }
     }
 }
 

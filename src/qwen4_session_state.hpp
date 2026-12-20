@@ -15,7 +15,7 @@ namespace n100 {
 
 struct __attribute__((packed)) Qwen4SessionHeader {
     uint32_t magic;              // 0x31545351 ("QST1")
-    uint32_t version;            // 1
+    uint32_t version;            // 4 (invalidates states built before O_DIRECT Engram + batch A2/DeltaNet/MoE fixes)
     uint32_t pos;                // Active sequence position (tokens in KV/history)
     uint32_t vocab_size;
     uint32_t n_gqa;              // 10
@@ -76,7 +76,7 @@ inline bool save_qwen4_session_state(
 
     Qwen4SessionHeader hdr{};
     hdr.magic              = 0x31545351U; // "QST1"
-    hdr.version            = 1U;
+    hdr.version            = 4U;
     hdr.pos                = static_cast<uint32_t>(cur_pos);
     hdr.vocab_size         = static_cast<uint32_t>(rt.vocab_size);
     hdr.n_gqa              = static_cast<uint32_t>(n_gqa);
@@ -176,7 +176,7 @@ inline bool load_qwen4_session_state(
         if (err_out) *err_out = "Truncated session header";
         return false;
     }
-    if (hdr.magic != 0x31545351U || hdr.version != 1U) {
+    if (hdr.magic != 0x31545351U || hdr.version != 4U) {
         if (err_out) *err_out = "Invalid session magic/version";
         return false;
     }

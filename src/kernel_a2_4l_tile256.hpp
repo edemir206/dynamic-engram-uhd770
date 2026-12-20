@@ -84,6 +84,16 @@ struct A24LTile256Activation {
     AlignedBuffer<uint8_t> luts;    // [n_groups * 1024] bytes
 };
 
+namespace a2_prep_detail {
+// 16-entry subset masks for 4-bit LUT indices (bit m selects x[m]); duplicated for both 128-bit lanes.
+alignas(32) inline constexpr uint8_t kLutMasks[4][32] = {
+    {0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF},
+    {0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF},
+    {0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+};
+} // namespace a2_prep_detail
+
 inline void prepare_a2_4l_tile256_act(
     const float *x, int K, bool use_fwht, uint64_t fwht_seed, A24LTile256Activation &out,
     const float *inv_smooth = nullptr) {
@@ -97,11 +107,25 @@ inline void prepare_a2_4l_tile256_act(
         out.luts    = AlignedBuffer<uint8_t>(static_cast<std::size_t>(ng) * 1024ULL, false);
     }
 
-    alignas(32) float rademacher[256];
-    if (use_fwht) fill_rademacher_256(rademacher, fwht_seed);
+    const float *rademacher = nullptr;
+    if (use_fwht) {
+        // Cache the last 256 Rademacher signs per worker thread: prefill repeatedly prepares
+        // many activation tiles with the same layer/sub-layer seed (bit-identical values).
+        alignas(32) static thread_local float cached_rademacher[256];
+        static thread_local uint64_t cached_seed = 0;
+        static thread_local bool cached_valid = false;
+        if (!cached_valid || cached_seed != fwht_seed) {
+            fill_rademacher_256(cached_rademacher, fwht_seed);
+            cached_seed = fwht_seed;
+            cached_valid = true;
+        }
+        rademacher = cached_rademacher;
+    }
 
     alignas(32) float buf[256];
-    int8_t xq[256];
+    alignas(32) int8_t xq[256];
+    const __m256i vmin = _mm256_set1_epi32(-31);
+    const __m256i vmax = _mm256_set1_epi32(31);
 
     for (int g = 0; g < ng; ++g) {
         const float *xg = x + static_cast<std::size_t>(g) * 256ULL;
@@ -126,50 +150,59 @@ inline void prepare_a2_4l_tile256_act(
             std::memcpy(buf, xg, 256 * sizeof(float));
         }
 
-        float amax = 0.0f;
-        for (int i = 0; i < 256; ++i) {
-            const float a = std::fabs(buf[i]);
-            if (a > amax) amax = a;
+        // Vectorized amax (max is order-independent, bit-identical to scalar loop).
+        const __m256 vabs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+        __m256 vmaxv = _mm256_setzero_ps();
+        for (int i = 0; i < 256; i += 8) {
+            vmaxv = _mm256_max_ps(vmaxv, _mm256_and_ps(_mm256_load_ps(buf + i), vabs_mask));
         }
+        __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(vmaxv), _mm256_extractf128_ps(vmaxv, 1));
+        m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+        const float amax = _mm_cvtss_f32(m128);
         const float sc = (amax > 1e-12f) ? (amax / 31.0f) : 1.0f;
         const float inv_sc = (amax > 1e-12f) ? (31.0f / amax) : 0.0f;
         out.x_scale[g] = sc;
 
-        int32_t x_sum = 0;
-        for (int i = 0; i < 256; ++i) {
-            int v = static_cast<int>(std::lrintf(buf[i] * inv_sc));
-            if (v > 31) v = 31;
-            if (v < -31) v = -31;
-            xq[i] = static_cast<int8_t>(v);
-            x_sum += v;
+        // Vectorized quantize: multiplies, rounds nearest-even (same as lrintf), clamps to [-31,31], packs int8.
+        const __m256 vinv = _mm256_set1_ps(inv_sc);
+        __m256i vsum = _mm256_setzero_si256();
+        for (int i = 0; i < 256; i += 8) {
+            __m256i vi = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_load_ps(buf + i), vinv));
+            vi = _mm256_max_epi32(vi, vmin);
+            vi = _mm256_min_epi32(vi, vmax);
+            vsum = _mm256_add_epi32(vsum, vi);
+            const __m128i lo32 = _mm256_castsi256_si128(vi);
+            const __m128i hi32 = _mm256_extracti128_si256(vi, 1);
+            const __m128i w16 = _mm_packs_epi32(lo32, hi32);
+            const __m128i b8  = _mm_packs_epi16(w16, w16);
+            _mm_storel_epi64(reinterpret_cast<__m128i *>(xq + i), b8);
         }
+        alignas(32) int32_t sum_lanes[8];
+        _mm256_store_si256(reinterpret_cast<__m256i *>(sum_lanes), vsum);
+        const int32_t x_sum = sum_lanes[0] + sum_lanes[1] + sum_lanes[2] + sum_lanes[3]
+                            + sum_lanes[4] + sum_lanes[5] + sum_lanes[6] + sum_lanes[7];
         out.x_bias[g] = 192 * 256 + 3 * x_sum;
 
-        // Build 1.0 KiB LUT8 (32 pairs x 32 bytes) for this 256-group
+        // Vectorized 1.0 KiB LUT8 build: 32 pairs x 32 bytes (lane0 = weights 0..3, lane1 = 4..7).
         uint8_t *lut_g = out.luts.data() + static_cast<std::size_t>(g) * 1024ULL;
+        const __m256i v128 = _mm256_set1_epi8(static_cast<char>(128));
+        const __m256i M0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(a2_prep_detail::kLutMasks[0]));
+        const __m256i M1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(a2_prep_detail::kLutMasks[1]));
+        const __m256i M2 = _mm256_load_si256(reinterpret_cast<const __m256i *>(a2_prep_detail::kLutMasks[2]));
+        const __m256i M3 = _mm256_load_si256(reinterpret_cast<const __m256i *>(a2_prep_detail::kLutMasks[3]));
         for (int p = 0; p < 32; ++p) {
-            uint8_t *dst = lut_g + static_cast<std::size_t>(p) * 32ULL;
-            for (int lane = 0; lane < 2; ++lane) {
-                const int kb = p * 8 + lane * 4;
-                const int x0 = xq[kb + 0], x1 = xq[kb + 1], x2 = xq[kb + 2], x3 = xq[kb + 3];
-                // Gray-like direct 16 sums in [-124, 124] -> +128 in [4, 252]
-                dst[lane * 16 +  0] = static_cast<uint8_t>(128);
-                dst[lane * 16 +  1] = static_cast<uint8_t>(x0 + 128);
-                dst[lane * 16 +  2] = static_cast<uint8_t>(x1 + 128);
-                dst[lane * 16 +  3] = static_cast<uint8_t>(x0 + x1 + 128);
-                dst[lane * 16 +  4] = static_cast<uint8_t>(x2 + 128);
-                dst[lane * 16 +  5] = static_cast<uint8_t>(x0 + x2 + 128);
-                dst[lane * 16 +  6] = static_cast<uint8_t>(x1 + x2 + 128);
-                dst[lane * 16 +  7] = static_cast<uint8_t>(x0 + x1 + x2 + 128);
-                dst[lane * 16 +  8] = static_cast<uint8_t>(x3 + 128);
-                dst[lane * 16 +  9] = static_cast<uint8_t>(x0 + x3 + 128);
-                dst[lane * 16 + 10] = static_cast<uint8_t>(x1 + x3 + 128);
-                dst[lane * 16 + 11] = static_cast<uint8_t>(x0 + x1 + x3 + 128);
-                dst[lane * 16 + 12] = static_cast<uint8_t>(x2 + x3 + 128);
-                dst[lane * 16 + 13] = static_cast<uint8_t>(x0 + x2 + x3 + 128);
-                dst[lane * 16 + 14] = static_cast<uint8_t>(x1 + x2 + x3 + 128);
-                dst[lane * 16 + 15] = static_cast<uint8_t>(x0 + x1 + x2 + x3 + 128);
-            }
+            const int kb = p * 8;
+            const __m256i X0 = _mm256_set_m128i(_mm_set1_epi8(xq[kb + 4]), _mm_set1_epi8(xq[kb + 0]));
+            const __m256i X1 = _mm256_set_m128i(_mm_set1_epi8(xq[kb + 5]), _mm_set1_epi8(xq[kb + 1]));
+            const __m256i X2 = _mm256_set_m128i(_mm_set1_epi8(xq[kb + 6]), _mm_set1_epi8(xq[kb + 2]));
+            const __m256i X3 = _mm256_set_m128i(_mm_set1_epi8(xq[kb + 7]), _mm_set1_epi8(xq[kb + 3]));
+            __m256i res = v128;
+            res = _mm256_add_epi8(res, _mm256_and_si256(M0, X0));
+            res = _mm256_add_epi8(res, _mm256_and_si256(M1, X1));
+            res = _mm256_add_epi8(res, _mm256_and_si256(M2, X2));
+            res = _mm256_add_epi8(res, _mm256_and_si256(M3, X3));
+            _mm256_store_si256(reinterpret_cast<__m256i *>(lut_g + static_cast<std::size_t>(p) * 32ULL), res);
         }
     }
 }
@@ -328,8 +361,7 @@ inline void gemv_a2_4l_tile256_raw(
         const uint8_t *rb1 = has_second ? (w_base + static_cast<std::size_t>(rb + 1) * rb_stride) : rb0;
 
         const __m256i mask_0f = _mm256_set1_epi8(0x0F);
-        const __m256i zero    = _mm256_setzero_si256();
-
+        const __m256i c21     = _mm256_set1_epi16(0x0102); // unsigned bytes [2,1] for (h,l)
         __m256 f32_00 = _mm256_setzero_ps(), f32_01 = _mm256_setzero_ps();
         __m256 f32_10 = _mm256_setzero_ps(), f32_11 = _mm256_setzero_ps();
 
@@ -350,18 +382,15 @@ inline void gemv_a2_4l_tile256_raw(
                 const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(p0 + static_cast<std::size_t>(p) * 32ULL));
                 const __m256i l0_u8 = _mm256_shuffle_epi8(lv, _mm256_and_si256(w0, mask_0f));
                 const __m256i h0_u8 = _mm256_shuffle_epi8(lv, _mm256_and_si256(_mm256_srli_epi16(w0, 4), mask_0f));
-                const __m256i h0_lo = _mm256_unpacklo_epi8(h0_u8, zero);
-                const __m256i h0_hi = _mm256_unpackhi_epi8(h0_u8, zero);
-                a16_00 = _mm256_add_epi16(a16_00, _mm256_add_epi16(_mm256_add_epi16(h0_lo, h0_lo), _mm256_unpacklo_epi8(l0_u8, zero)));
-                a16_01 = _mm256_add_epi16(a16_01, _mm256_add_epi16(_mm256_add_epi16(h0_hi, h0_hi), _mm256_unpackhi_epi8(l0_u8, zero)));
+                // vpmaddubsw pairs (h,l) with coeff [2,1] -> 2*h + l, saving 4 unpacks+adds per row.
+                a16_00 = _mm256_add_epi16(a16_00, _mm256_maddubs_epi16(_mm256_unpacklo_epi8(h0_u8, l0_u8), c21));
+                a16_01 = _mm256_add_epi16(a16_01, _mm256_maddubs_epi16(_mm256_unpackhi_epi8(h0_u8, l0_u8), c21));
 
                 const __m256i w1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(p1 + static_cast<std::size_t>(p) * 32ULL));
                 const __m256i l1_u8 = _mm256_shuffle_epi8(lv, _mm256_and_si256(w1, mask_0f));
                 const __m256i h1_u8 = _mm256_shuffle_epi8(lv, _mm256_and_si256(_mm256_srli_epi16(w1, 4), mask_0f));
-                const __m256i h1_lo = _mm256_unpacklo_epi8(h1_u8, zero);
-                const __m256i h1_hi = _mm256_unpackhi_epi8(h1_u8, zero);
-                a16_10 = _mm256_add_epi16(a16_10, _mm256_add_epi16(_mm256_add_epi16(h1_lo, h1_lo), _mm256_unpacklo_epi8(l1_u8, zero)));
-                a16_11 = _mm256_add_epi16(a16_11, _mm256_add_epi16(_mm256_add_epi16(h1_hi, h1_hi), _mm256_unpackhi_epi8(l1_u8, zero)));
+                a16_10 = _mm256_add_epi16(a16_10, _mm256_maddubs_epi16(_mm256_unpacklo_epi8(h1_u8, l1_u8), c21));
+                a16_11 = _mm256_add_epi16(a16_11, _mm256_maddubs_epi16(_mm256_unpackhi_epi8(h1_u8, l1_u8), c21));
             }
 
             const __m256i vbias = _mm256_set1_epi32(xb_base[g]);
@@ -573,10 +602,11 @@ inline void gemv_a2_8l_tile256_one_rb(
         const uint8_t *p2  = t0 + 32 + 1024;
         const uint8_t *lg  = lut_base + static_cast<std::size_t>(g) * 1024ULL;
 
-        // Dual-port vpaddw (P0+P1) on Gracemont B=1; defer shifts outside p-loop for u1/u2!
-        __m256i u0_00 = _mm256_setzero_si256(), u0_01 = _mm256_setzero_si256();
-        __m256i u1_00 = _mm256_setzero_si256(), u1_01 = _mm256_setzero_si256();
+        // v0 + 2*v1 via vpmaddubsw, v2 accumulated separately and shifted once per group.
+        const __m256i c12 = _mm256_set1_epi16(0x0201); // unsigned bytes [1,2] for (v0,v1)
+        __m256i u01_00 = _mm256_setzero_si256(), u01_01 = _mm256_setzero_si256();
         __m256i u2_00 = _mm256_setzero_si256(), u2_01 = _mm256_setzero_si256();
+        const __m256i zero = _mm256_setzero_si256();
 
         for (int p = 0; p < 32; ++p) {
             const __m256i lv = _mm256_load_si256(reinterpret_cast<const __m256i *>(lg + static_cast<std::size_t>(p) * 32ULL));
@@ -590,15 +620,13 @@ inline void gemv_a2_8l_tile256_one_rb(
             const __m256i v1 = _mm256_shuffle_epi8(lv, _mm256_and_si256(_mm256_srli_epi16(w01, 4), mask_0f));
             const __m256i v2 = _mm256_shuffle_epi8(lv, idx_b2);
 
-            u0_00 = _mm256_add_epi16(u0_00, _mm256_unpacklo_epi8(v0, zero));
-            u0_01 = _mm256_add_epi16(u0_01, _mm256_unpackhi_epi8(v0, zero));
-            u1_00 = _mm256_add_epi16(u1_00, _mm256_unpacklo_epi8(v1, zero));
-            u1_01 = _mm256_add_epi16(u1_01, _mm256_unpackhi_epi8(v1, zero));
+            u01_00 = _mm256_add_epi16(u01_00, _mm256_maddubs_epi16(_mm256_unpacklo_epi8(v0, v1), c12));
+            u01_01 = _mm256_add_epi16(u01_01, _mm256_maddubs_epi16(_mm256_unpackhi_epi8(v0, v1), c12));
             u2_00 = _mm256_add_epi16(u2_00, _mm256_unpacklo_epi8(v2, zero));
             u2_01 = _mm256_add_epi16(u2_01, _mm256_unpackhi_epi8(v2, zero));
         }
-        const __m256i u16_00 = _mm256_add_epi16(u0_00, _mm256_add_epi16(_mm256_slli_epi16(u1_00, 1), _mm256_slli_epi16(u2_00, 2)));
-        const __m256i u16_01 = _mm256_add_epi16(u0_01, _mm256_add_epi16(_mm256_slli_epi16(u1_01, 1), _mm256_slli_epi16(u2_01, 2)));
+        const __m256i u16_00 = _mm256_add_epi16(u01_00, _mm256_slli_epi16(u2_00, 2));
+        const __m256i u16_01 = _mm256_add_epi16(u01_01, _mm256_slli_epi16(u2_01, 2));
 
         const int32_t x_sum = (xb_base[g] - 192 * 256) / 3;
         const __m256i vbias = _mm256_set1_epi32(114688 + 7 * x_sum);
@@ -653,7 +681,6 @@ inline void gemm_a2_4l_tile256_batch_tmpl(
         const uint8_t *rb0 = w_base + static_cast<std::size_t>(rb) * rb_stride;
         if (rb + 1 < n_rb) _mm_prefetch(reinterpret_cast<const char *>(rb0 + rb_stride), _MM_HINT_T0);
         const __m256i mask_0f = _mm256_set1_epi8(0x0F);
-        const __m256i w12     = _mm256_set1_epi16(0x0201);
 
         __m256 f0[B], f1[B];
         for (int b = 0; b < B; ++b) { f0[b] = _mm256_setzero_ps(); f1[b] = _mm256_setzero_ps(); }
@@ -666,7 +693,9 @@ inline void gemm_a2_4l_tile256_batch_tmpl(
 
             __m256i a0[B], a1[B];
             for (int b = 0; b < B; ++b) { a0[b] = _mm256_setzero_si256(); a1[b] = _mm256_setzero_si256(); }
+            const __m256i c21 = _mm256_set1_epi16(0x0102); // bytes [2,1] -> 2*h + 1*l
 
+            #pragma GCC unroll 2
             for (int p = 0; p < 32; ++p) {
                 const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(p0 + static_cast<std::size_t>(p) * 32ULL));
                 const __m256i idx_lo = _mm256_and_si256(w0, mask_0f);
@@ -675,8 +704,9 @@ inline void gemm_a2_4l_tile256_batch_tmpl(
                     const __m256i lv = _mm256_load_si256(reinterpret_cast<const __m256i *>(lg[b] + static_cast<std::size_t>(p) * 32ULL));
                     const __m256i l_u8 = _mm256_shuffle_epi8(lv, idx_lo);
                     const __m256i h_u8 = _mm256_shuffle_epi8(lv, idx_hi);
-                    a0[b] = _mm256_add_epi16(a0[b], _mm256_maddubs_epi16(_mm256_unpacklo_epi8(l_u8, h_u8), w12));
-                    a1[b] = _mm256_add_epi16(a1[b], _mm256_maddubs_epi16(_mm256_unpackhi_epi8(l_u8, h_u8), w12));
+                    // vpmaddubsw: unsigned b0/b1 bytes times [2,1], exact 2*h + l without separate widen/adds.
+                    a0[b] = _mm256_add_epi16(a0[b], _mm256_maddubs_epi16(_mm256_unpacklo_epi8(h_u8, l_u8), c21));
+                    a1[b] = _mm256_add_epi16(a1[b], _mm256_maddubs_epi16(_mm256_unpackhi_epi8(h_u8, l_u8), c21));
                 }
             }
 
@@ -728,21 +758,17 @@ inline void gemm_a2_4l_tile256_batch_raw(
 }
 
 template <int B>
-inline void gemm_a2_8l_tile256_batch_tmpl(
-    const uint8_t *w_base, int M, int K,
-    const A24LTile256Activation *const *acts, float *const *ys, int num_threads) {
-    const int n_rb = M / 16;
-    const int ng   = K / 256;
+inline void gemm_a2_8l_tile256_rb(
+    const uint8_t *w_base, int rb, int n_rb, int K,
+    const A24LTile256Activation *const *acts, float *const *ys) noexcept {
+    const int ng = K / 256;
     const std::size_t rb_stride = static_cast<std::size_t>(ng) * A28LTile256Matrix::TILE_BYTES;
 
-    #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1)
-    for (int rb = 0; rb < n_rb; ++rb) {
         const uint8_t *rb0 = w_base + static_cast<std::size_t>(rb) * rb_stride;
         if (rb + 1 < n_rb) _mm_prefetch(reinterpret_cast<const char *>(rb0 + rb_stride), _MM_HINT_T0);
         const __m256i mask_0f     = _mm256_set1_epi8(0x0F);
         const __m128i mask_0f_128 = _mm_set1_epi8(0x0F);
         const __m256i zero        = _mm256_setzero_si256();
-        const __m256i w12         = _mm256_set1_epi16(0x0201);
 
         __m256 f0[B], f1[B];
         for (int b = 0; b < B; ++b) { f0[b] = _mm256_setzero_ps(); f1[b] = _mm256_setzero_ps(); }
@@ -756,7 +782,9 @@ inline void gemm_a2_8l_tile256_batch_tmpl(
 
             __m256i u0[B], u1[B];
             for (int b = 0; b < B; ++b) { u0[b] = _mm256_setzero_si256(); u1[b] = _mm256_setzero_si256(); }
+            const __m256i c12 = _mm256_set1_epi16(0x0201); // bytes [1,2] -> v0 + 2*v1
 
+            #pragma GCC unroll 4
             for (int p = 0; p < 32; ++p) {
                 const __m256i w01 = _mm256_load_si256(reinterpret_cast<const __m256i *>(p01 + static_cast<std::size_t>(p) * 32ULL));
                 const __m128i w2p = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p2 + static_cast<std::size_t>(p) * 16ULL));
@@ -771,12 +799,13 @@ inline void gemm_a2_8l_tile256_batch_tmpl(
                     const __m256i v0 = _mm256_shuffle_epi8(lv, idx_b0);
                     const __m256i v1 = _mm256_shuffle_epi8(lv, idx_b1);
                     const __m256i v2 = _mm256_shuffle_epi8(lv, idx_b2);
-                    u0[b] = _mm256_add_epi16(u0[b], _mm256_add_epi16(
-                        _mm256_maddubs_epi16(_mm256_unpacklo_epi8(v0, v1), w12),
-                        _mm256_slli_epi16(_mm256_unpacklo_epi8(v2, zero), 2)));
-                    u1[b] = _mm256_add_epi16(u1[b], _mm256_add_epi16(
-                        _mm256_maddubs_epi16(_mm256_unpackhi_epi8(v0, v1), w12),
-                        _mm256_slli_epi16(_mm256_unpackhi_epi8(v2, zero), 2)));
+                    // v0 + 2*v1 via vpmaddubsw, then + 4*v2 (zero-extended 16-bit).
+                    const __m256i m_lo = _mm256_maddubs_epi16(_mm256_unpacklo_epi8(v0, v1), c12);
+                    const __m256i m_hi = _mm256_maddubs_epi16(_mm256_unpackhi_epi8(v0, v1), c12);
+                    const __m256i z_lo = _mm256_slli_epi16(_mm256_unpacklo_epi8(v2, zero), 2);
+                    const __m256i z_hi = _mm256_slli_epi16(_mm256_unpackhi_epi8(v2, zero), 2);
+                    u0[b] = _mm256_add_epi16(u0[b], _mm256_add_epi16(m_lo, z_lo));
+                    u1[b] = _mm256_add_epi16(u1[b], _mm256_add_epi16(m_hi, z_hi));
                 }
             }
 
@@ -799,6 +828,76 @@ inline void gemm_a2_8l_tile256_batch_tmpl(
         for (int b = 0; b < B; ++b) {
             _mm256_storeu_ps(ys[b] + rb * 16,     f0[b]);
             _mm256_storeu_ps(ys[b] + rb * 16 + 8, f1[b]);
+        }
+}
+
+template <int B>
+inline void gemm_a2_8l_tile256_batch_omp_for(
+    const uint8_t *w_base, int M, int K,
+    const A24LTile256Activation *const *acts, float *const *ys) {
+    const int n_rb = M / 16;
+    #pragma omp for schedule(static)
+    for (int rb = 0; rb < n_rb; ++rb) {
+        gemm_a2_8l_tile256_rb<B>(w_base, rb, n_rb, K, acts, ys);
+    }
+}
+
+template <int B>
+inline void gemm_a2_8l_tile256_batch_tmpl(
+    const uint8_t *w_base, int M, int K,
+    const A24LTile256Activation *const *acts, float *const *ys, int num_threads) {
+    if (num_threads > 1) {
+        #pragma omp parallel num_threads(num_threads)
+        {
+            gemm_a2_8l_tile256_batch_omp_for<B>(w_base, M, K, acts, ys);
+        }
+    } else {
+        const int n_rb = M / 16;
+        for (int rb = 0; rb < n_rb; ++rb) {
+            gemm_a2_8l_tile256_rb<B>(w_base, rb, n_rb, K, acts, ys);
+        }
+    }
+}
+
+inline void gemm_a2_8l_tile256_batch_omp_for_ptrs(
+    const uint8_t *w_base, int M, int K,
+    const A24LTile256Activation *const *acts, int B, float *const *ys) {
+    switch (B) {
+        case 1: gemm_a2_8l_tile256_batch_omp_for<1>(w_base, M, K, acts, ys); break;
+        case 2: gemm_a2_8l_tile256_batch_omp_for<2>(w_base, M, K, acts, ys); break;
+        case 3: gemm_a2_8l_tile256_batch_omp_for<3>(w_base, M, K, acts, ys); break;
+        case 4: gemm_a2_8l_tile256_batch_omp_for<4>(w_base, M, K, acts, ys); break;
+        case 5: gemm_a2_8l_tile256_batch_omp_for<5>(w_base, M, K, acts, ys); break;
+        case 6: gemm_a2_8l_tile256_batch_omp_for<6>(w_base, M, K, acts, ys); break;
+        case 7: gemm_a2_8l_tile256_batch_omp_for<7>(w_base, M, K, acts, ys); break;
+        case 8: gemm_a2_8l_tile256_batch_omp_for<8>(w_base, M, K, acts, ys); break;
+        default: assert(false && "B must be 1..8"); break;
+    }
+}
+
+struct A2Gemm8lMatDesc {
+    const uint8_t *w;
+    int M;
+    int K;
+    float * const *ys;
+};
+
+// Fused prepare + 1..N A2-8L batched gemms in ONE persistent OpenMP region per layer.
+inline void prepare_and_gemm_a2_8l_multi(
+    const float * const *prep_x, int B, int prep_K, uint64_t prep_seed, const float *prep_inv_smooth,
+    A24LTile256Activation *prep_acts, const A2Gemm8lMatDesc *mats, int n_mats, int num_threads) {
+    assert(B >= 1 && B <= 8 && n_mats >= 1);
+    for (int mi = 0; mi < n_mats; ++mi) assert(mats[mi].K == prep_K);
+    const A24LTile256Activation *aptrs[8];
+    for (int b = 0; b < B; ++b) aptrs[b] = &prep_acts[b];
+    #pragma omp parallel num_threads(num_threads) if (num_threads > 1)
+    {
+        #pragma omp for schedule(static)
+        for (int b = 0; b < B; ++b) {
+            prepare_a2_4l_tile256_act(prep_x[b], prep_K, true, prep_seed, prep_acts[b], prep_inv_smooth);
+        }
+        for (int mi = 0; mi < n_mats; ++mi) {
+            gemm_a2_8l_tile256_batch_omp_for_ptrs(mats[mi].w, mats[mi].M, mats[mi].K, aptrs, B, mats[mi].ys);
         }
     }
 }

@@ -42,32 +42,56 @@ inline void prepare_igpu_a2_batch_acts(
             if (inv_smooth_scale) {
                 const float *is = inv_smooth_scale + static_cast<std::size_t>(g) * 256ULL;
                 if (use_fwht) {
-                    for (int i = 0; i < 256; ++i) buf[i] = src[i] * is[i] * rademacher[i];
+                    for (int i = 0; i < 256; i += 8) {
+                        const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(src + i), _mm256_loadu_ps(is + i));
+                        _mm256_store_ps(buf + i, _mm256_mul_ps(v, _mm256_load_ps(rademacher + i)));
+                    }
                     fwht256_inplace(buf);
                 } else {
-                    for (int i = 0; i < 256; ++i) buf[i] = src[i] * is[i];
+                    for (int i = 0; i < 256; i += 8) {
+                        _mm256_store_ps(buf + i, _mm256_mul_ps(_mm256_loadu_ps(src + i), _mm256_loadu_ps(is + i)));
+                    }
                 }
             } else if (use_fwht) {
-                for (int i = 0; i < 256; ++i) buf[i] = src[i] * rademacher[i];
+                for (int i = 0; i < 256; i += 8) {
+                    _mm256_store_ps(buf + i, _mm256_mul_ps(_mm256_loadu_ps(src + i), _mm256_load_ps(rademacher + i)));
+                }
                 fwht256_inplace(buf);
             } else {
                 std::memcpy(buf, src, 256 * sizeof(float));
             }
-            float amax = 0.0f;
-            for (int i = 0; i < 256; ++i) amax = std::max(amax, std::fabs(buf[i]));
+            const __m256 vabs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+            __m256 vmaxv = _mm256_setzero_ps();
+            for (int i = 0; i < 256; i += 8) {
+                vmaxv = _mm256_max_ps(vmaxv, _mm256_and_ps(_mm256_load_ps(buf + i), vabs_mask));
+            }
+            __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(vmaxv), _mm256_extractf128_ps(vmaxv, 1));
+            m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+            m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+            const float amax = _mm_cvtss_f32(m128);
             const float x_sc = (amax > 1e-12f) ? (amax / 31.0f) : 1.0f;
             const float inv_sc = (amax > 1e-12f) ? (31.0f / amax) : 0.0f;
             ds[g] = x_sc;
-            int32_t xsum = 0;
+            const __m256 vinv = _mm256_set1_ps(inv_sc);
+            const __m256i vmin = _mm256_set1_epi32(-31);
+            const __m256i vmax = _mm256_set1_epi32(31);
+            __m256i vsum = _mm256_setzero_si256();
             int8_t *dg = dq + static_cast<std::size_t>(g) * 256ULL;
-            for (int i = 0; i < 256; ++i) {
-                int v = static_cast<int>(std::lrintf(buf[i] * inv_sc));
-                if (v > 31) v = 31;
-                if (v < -31) v = -31;
-                dg[i] = static_cast<int8_t>(v);
-                xsum += v;
+            for (int i = 0; i < 256; i += 8) {
+                __m256i vi = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_load_ps(buf + i), vinv));
+                vi = _mm256_max_epi32(vi, vmin);
+                vi = _mm256_min_epi32(vi, vmax);
+                vsum = _mm256_add_epi32(vsum, vi);
+                const __m128i lo32 = _mm256_castsi256_si128(vi);
+                const __m128i hi32 = _mm256_extracti128_si256(vi, 1);
+                const __m128i w16 = _mm_packs_epi32(lo32, hi32);
+                const __m128i b8  = _mm_packs_epi16(w16, w16);
+                _mm_storel_epi64(reinterpret_cast<__m128i *>(dg + i), b8);
             }
-            dx[g] = xsum;
+            alignas(32) int32_t sum_lanes[8];
+            _mm256_store_si256(reinterpret_cast<__m256i *>(sum_lanes), vsum);
+            dx[g] = sum_lanes[0] + sum_lanes[1] + sum_lanes[2] + sum_lanes[3]
+                  + sum_lanes[4] + sum_lanes[5] + sum_lanes[6] + sum_lanes[7];
         }
     }
 }
@@ -90,10 +114,11 @@ inline void prepare_igpu_a2_batch_acts(
 //   2 = X_scale  (float[],    [B, ng])
 //   3 = X_sum    (int32_t[],  [B, ng])
 //   4 = Y_f32    (float[],    [B, M])
-// PushConstants (24 bytes):
-//   {uint32_t M, uint32_t ng, uint32_t B, uint32_t w_u32_offset, uint32_t y_f32_offset, uint32_t y_stride_m}
+// PushConstants (28 bytes):
+//   {M, ng, B, w_u32_offset, y_f32_offset, y_stride_m, b_offset}
 // ============================================================================
-inline std::vector<uint32_t> emit_spirv_dp4a_a2_tile256(bool is_8l) {
+inline std::vector<uint32_t> emit_spirv_dp4a_a2_tile256(
+    bool is_8l, bool predicate_invalid_tokens = false) {
     SpirvBuilder sb;
 
     constexpr uint16_t OpExtInstImport = 11;
@@ -153,7 +178,7 @@ inline std::vector<uint32_t> emit_spirv_dp4a_a2_tile256(bool is_8l) {
     };
 
     const uint32_t c_u0 = add_u32(0), c_u1 = add_u32(1), c_u2 = add_u32(2), c_u3 = add_u32(3);
-    const uint32_t c_u4 = add_u32(4), c_u5 = add_u32(5), c_u7 = add_u32(7), c_u8 = add_u32(8);
+    const uint32_t c_u4 = add_u32(4), c_u5 = add_u32(5), c_u6 = add_u32(6), c_u7 = add_u32(7), c_u8 = add_u32(8);
     const uint32_t c_u16 = add_u32(16), c_u32 = add_u32(32), c_u48 = add_u32(48), c_u63 = add_u32(63), c_u64 = add_u32(64);
     const uint32_t c_u264 = add_u32(264), c_u512 = add_u32(512);
     const uint32_t c_tile_u32 = add_u32(is_8l ? 392U : 264U);
@@ -181,7 +206,7 @@ inline std::vector<uint32_t> emit_spirv_dp4a_a2_tile256(bool is_8l) {
     SpirvBuilder::append_op(sb.types_, spv::OpTypeStruct, {t_ssbo_u32, t_rta_u32});
     SpirvBuilder::append_op(sb.types_, spv::OpTypeStruct, {t_ssbo_i32, t_rta_i32});
     SpirvBuilder::append_op(sb.types_, spv::OpTypeStruct, {t_ssbo_f32, t_rta_f32});
-    SpirvBuilder::append_op(sb.types_, spv::OpTypeStruct, {t_pc_s, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32});
+    SpirvBuilder::append_op(sb.types_, spv::OpTypeStruct, {t_pc_s, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32, t_u32});
     SpirvBuilder::append_op(sb.types_, spv::OpTypeArray, {t_slm_wx, t_u32, c_u512}); // 8 k x 64 row/tok = 2 KiB
     SpirvBuilder::append_op(sb.types_, spv::OpTypeArray, {t_slm_sc, t_f32, c_u64});  // 64 f32 scales = 0.25 KiB
 
@@ -195,7 +220,7 @@ inline std::vector<uint32_t> emit_spirv_dp4a_a2_tile256(bool is_8l) {
     SpirvBuilder::append_op(sb.dec_, spv::OpDecorate, {t_ssbo_f32, spv::DecBlock});
     SpirvBuilder::append_op(sb.dec_, spv::OpMemberDecorate, {t_ssbo_f32, 0, spv::DecOffset, 0});
     SpirvBuilder::append_op(sb.dec_, spv::OpDecorate, {t_pc_s, spv::DecBlock});
-    for (uint32_t m = 0; m < 6; ++m) {
+    for (uint32_t m = 0; m < 7; ++m) {
         SpirvBuilder::append_op(sb.dec_, spv::OpMemberDecorate, {t_pc_s, m, spv::DecOffset, m * 4});
     }
 
@@ -303,12 +328,21 @@ inline std::vector<uint32_t> emit_spirv_dp4a_a2_tile256(bool is_8l) {
     op(spv::OpVariable, {tp_u32_fn, lv_s, spv::StorageFunction});
 
     uint32_t lv_acc[4][4], lv_facc[4][4]; // TM=4 rows x TN=4 tokens = 16 accumulators
+
+    // All Function-storage variables must be declared before any
+    // non-variable instruction in the first basic block.
     for (int m = 0; m < 4; ++m) {
         for (int t = 0; t < 4; ++t) {
             lv_acc[m][t]  = sb.next_id();
             lv_facc[m][t] = sb.next_id();
             op(spv::OpVariable, {tp_i32_fn, lv_acc[m][t],  spv::StorageFunction});
             op(spv::OpVariable, {tp_f32_fn, lv_facc[m][t], spv::StorageFunction});
+        }
+    }
+
+    // Initialize only after all local variables have been declared.
+    for (int m = 0; m < 4; ++m) {
+        for (int t = 0; t < 4; ++t) {
             op(spv::OpStore, {lv_facc[m][t], c_f0});
         }
     }
@@ -319,6 +353,7 @@ inline std::vector<uint32_t> emit_spirv_dp4a_a2_tile256(bool is_8l) {
     const uint32_t pc_woff  = load_pc(c_u3);
     const uint32_t pc_yoff  = load_pc(c_u4);
     const uint32_t pc_ystr  = load_pc(c_u5);
+    const uint32_t pc_boff = load_pc(c_u6);
 
     const uint32_t wgid = sb.next_id(), lid = sb.next_id();
     op(spv::OpLoad, {t_vu3, wgid, v_wgid});
@@ -333,7 +368,7 @@ inline std::vector<uint32_t> emit_spirv_dp4a_a2_tile256(bool is_8l) {
     const uint32_t tid      = uadd(umul(ly, c_u16), lx);          // 0..255
     const uint32_t rb_base  = umul(rb_blk, c_u4);                 // first of 4 row-blocks
     const uint32_t row_base = umul(rb_blk, c_u64);                // first of 64 global rows
-    const uint32_t b_base   = umul(b_blk, c_u64);                 // first of 64 tokens (BN=64)
+    const uint32_t b_base   = uadd(umul(b_blk, c_u64), pc_boff);                 // first of 64 tokens (BN=64)
 
     // Cooperative W unpack mapping: 256 threads = 64 rows x 4 p-offsets (ZERO bank conflicts!)
     const uint32_t w_row    = uand(tid, c_u63);                   // 0..63 = (ly & 3)*16 + lx
@@ -488,25 +523,76 @@ inline std::vector<uint32_t> emit_spirv_dp4a_a2_tile256(bool is_8l) {
     // Barrier 1: slm_w[8][64] and slm_x[8][64] ready
     op(spv::OpControlBarrier, {c_scope_wg, c_scope_wg, c_sem_wg});
 
-    // C) Fully unrolled ki = 0..7: 128 back-to-back OpSDot (DP4A), 0 bank conflicts!
+    // C) Fully unrolled ki = 0..7: DP4A.
     for (int ki = 0; ki < 8; ++ki) {
-        uint32_t wv[4], xv[4];
-        for (int i = 0; i < 4; ++i) {
-            const uint32_t wp = sb.next_id(); wv[i] = sb.next_id();
-            op(spv::OpAccessChain, {tp_u32_wg, wp, v_slm_w, uadd(c_k64[ki], row_loc[i])});
-            op(spv::OpLoad, {t_u32, wv[i], wp});
+        uint32_t wv[4];
 
-            const uint32_t xp = sb.next_id(); xv[i] = sb.next_id();
-            op(spv::OpAccessChain, {tp_u32_wg, xp, v_slm_x, uadd(c_k64[ki], tok_loc[i])});
-            op(spv::OpLoad, {t_u32, xv[i], xp});
-        }
+        // W is shared by all four token accumulators.
         for (int m = 0; m < 4; ++m) {
+            const uint32_t wp = sb.next_id();
+            wv[m] = sb.next_id();
+            op(spv::OpAccessChain, {tp_u32_wg, wp, v_slm_w,
+                                    uadd(c_k64[ki], row_loc[m])});
+            op(spv::OpLoad, {t_u32, wv[m], wp});
+        }
+
+        if (!predicate_invalid_tokens) {
+            // Original path: calculate all four tokens.
+            uint32_t xv[4];
+
             for (int t = 0; t < 4; ++t) {
-                const uint32_t cur = sb.next_id(), d = sb.next_id(), nxt = sb.next_id();
-                op(spv::OpLoad, {t_i32, cur, lv_acc[m][t]});
-                op(spv::OpSDot, {t_i32, d, wv[m], xv[t], 0});
-                op(spv::OpIAdd, {t_i32, nxt, cur, d});
-                op(spv::OpStore, {lv_acc[m][t], nxt});
+                const uint32_t xp = sb.next_id();
+                xv[t] = sb.next_id();
+                op(spv::OpAccessChain, {tp_u32_wg, xp, v_slm_x,
+                                        uadd(c_k64[ki], tok_loc[t])});
+                op(spv::OpLoad, {t_u32, xv[t], xp});
+            }
+
+            for (int m = 0; m < 4; ++m) {
+                for (int t = 0; t < 4; ++t) {
+                    const uint32_t cur = sb.next_id();
+                    const uint32_t d = sb.next_id();
+                    const uint32_t nxt = sb.next_id();
+
+                    op(spv::OpLoad, {t_i32, cur, lv_acc[m][t]});
+                    op(spv::OpSDot, {t_i32, d, wv[m], xv[t], 0});
+                    op(spv::OpIAdd, {t_i32, nxt, cur, d});
+                    op(spv::OpStore, {lv_acc[m][t], nxt});
+                }
+            }
+        } else {
+            // Experimental path: skip X loads and DP4A for invalid tokens.
+            // All branches reconverge before the workgroup barrier.
+            for (int t = 0; t < 4; ++t) {
+                const uint32_t l_compute = sb.next_id();
+                const uint32_t l_merge = sb.next_id();
+
+                op(spv::OpSelectionMerge, {l_merge, 0});
+                op(spv::OpBranchConditional,
+                   {bt_ok[t], l_compute, l_merge});
+
+                op(spv::OpLabel, {l_compute});
+
+                const uint32_t xp = sb.next_id();
+                const uint32_t xv = sb.next_id();
+
+                op(spv::OpAccessChain, {tp_u32_wg, xp, v_slm_x,
+                                        uadd(c_k64[ki], tok_loc[t])});
+                op(spv::OpLoad, {t_u32, xv, xp});
+
+                for (int m = 0; m < 4; ++m) {
+                    const uint32_t cur = sb.next_id();
+                    const uint32_t d = sb.next_id();
+                    const uint32_t nxt = sb.next_id();
+
+                    op(spv::OpLoad, {t_i32, cur, lv_acc[m][t]});
+                    op(spv::OpSDot, {t_i32, d, wv[m], xv, 0});
+                    op(spv::OpIAdd, {t_i32, nxt, cur, d});
+                    op(spv::OpStore, {lv_acc[m][t], nxt});
+                }
+
+                op(spv::OpBranch, {l_merge});
+                op(spv::OpLabel, {l_merge});
             }
         }
     }
@@ -957,10 +1043,12 @@ struct IgpuA2PrefillEngine {
         uint32_t w_u32_offset;
         uint32_t y_f32_offset;
         uint32_t y_stride_m;
+        uint32_t b_offset;
     };
 
     std::unique_ptr<VulkanDp4aContext> vk;
     ComputePipelineObj pipe_8l{};
+    ComputePipelineObj pipe_8l_pred{};
     ComputePipelineObj pipe_4l{};
     ComputePipelineObj pipe_dec_8l[4]{}; // Wave 6C: specialized zero-barrier decode pipelines for B=1,2,3,4!
     UmaBuffer dense_uma{};   // Zero-copy 513 MiB dense_ram shared by CPU decode & iGPU prefill!
@@ -976,6 +1064,7 @@ struct IgpuA2PrefillEngine {
     void release() {
         if (!vk) return;
         vk->destroy_pipeline(pipe_8l);
+        vk->destroy_pipeline(pipe_8l_pred);
         vk->destroy_pipeline(pipe_4l);
         for (int i = 0; i < 4; ++i) vk->destroy_pipeline(pipe_dec_8l[i]);
         vk->destroy_buffer(y_f32_uma);
@@ -995,14 +1084,18 @@ struct IgpuA2PrefillEngine {
             x_u32_uma = vk->create_uma_buffer(static_cast<std::size_t>(MAX_B) * MAX_K);
             x_sc_uma  = vk->create_uma_buffer(static_cast<std::size_t>(MAX_B) * (MAX_K / 256) * sizeof(float));
             x_sum_uma = vk->create_uma_buffer(static_cast<std::size_t>(MAX_B) * (MAX_K / 256) * sizeof(int32_t));
-            y_f32_uma = vk->create_uma_buffer(static_cast<std::size_t>(MAX_B) * MAX_Y_ELEMS * sizeof(float));
+            y_f32_uma = vk->create_uma_buffer(2ULL * static_cast<std::size_t>(MAX_B) * MAX_Y_ELEMS * sizeof(float));
 
             auto spv8 = emit_spirv_dp4a_a2_tile256(true);
+            auto spv8_pred = emit_spirv_dp4a_a2_tile256(true, true);
             auto spv4 = emit_spirv_dp4a_a2_tile256(false);
+
             pipe_8l = vk->create_pipeline(spv8, 5, sizeof(PushArgs), nullptr, 1);
+            pipe_8l_pred = vk->create_pipeline(spv8_pred, 5, sizeof(PushArgs), nullptr, 1);
             pipe_4l = vk->create_pipeline(spv4, 5, sizeof(PushArgs), nullptr, 1);
 
             vk->bind_buffers_at(pipe_8l, 0, {&dense_uma, &x_u32_uma, &x_sc_uma, &x_sum_uma, &y_f32_uma});
+            vk->bind_buffers_at(pipe_8l_pred, 0, {&dense_uma, &x_u32_uma, &x_sc_uma, &x_sum_uma, &y_f32_uma});
             vk->bind_buffers_at(pipe_4l, 0, {&dense_uma, &x_u32_uma, &x_sc_uma, &x_sum_uma, &y_f32_uma});
             for (int b = 0; b < 4; ++b) {
                 auto spv_d = emit_spirv_dp4a_a2_decode_b(true, b + 1);
@@ -1034,8 +1127,10 @@ struct IgpuA2PrefillEngine {
     void run_dense_8l_multi(
         const float *X_f32, int B, int K, bool use_fwht, uint64_t fwht_seed,
         const float *inv_smooth_scale, int cpu_threads,
-        const MatDispatch *mats, int n_mats) {
+        const MatDispatch *mats, int n_mats,
+        int split_mode = -1, int y_slot = 0) {
         assert(ready && B >= 1 && B <= MAX_B && K <= MAX_K && (K % 256 == 0));
+        assert(split_mode >= -1 && split_mode <= 1);
         prepare_igpu_a2_batch_acts(
             X_f32, B, K, use_fwht, fwht_seed, inv_smooth_scale,
             static_cast<int8_t *>(x_u32_uma.mapped),
@@ -1047,21 +1142,91 @@ struct IgpuA2PrefillEngine {
         const uint32_t ng = static_cast<uint32_t>(K / 256);
         const uint32_t gy = static_cast<uint32_t>((B + 63) / 64);
 
+        // Automatic split dispatch is initially restricted to the exact
+        // QKV+Gate workload validated on Intel UHD 770:
+        // K=2048, M=8192+4096, B=72 or B=80.
+        const uint32_t y_slot_add = static_cast<uint32_t>(y_slot) *
+                                    static_cast<uint32_t>(MAX_B * MAX_Y_ELEMS);
+        const int batch_remainder = B % 64;
+
+        const bool auto_split_candidate =
+            K == 2048 &&
+            B >= 64 &&
+            (B == 72 || B == 80) &&
+            n_mats == 2 &&
+            mats != nullptr &&
+            mats[0].M == 8192 &&
+            mats[1].M == 4096 &&
+            (batch_remainder == 8 || batch_remainder == 16);
+
+        // -1 = automatic, 0 = original, 1 = forced split.
+        const bool use_split_dispatch =
+            split_mode == 1 ||
+            (split_mode == -1 && auto_split_candidate);
+
         vk->begin_batch();
         for (int i = 0; i < n_mats; ++i) {
             assert((mats[i].M % 64) == 0);
             const std::size_t boff = static_cast<std::size_t>(mats[i].w_ptr - base);
             assert((boff & 3ULL) == 0 && boff < dense_uma.size);
-            PushArgs pc{
-                static_cast<uint32_t>(mats[i].M),
-                ng,
-                static_cast<uint32_t>(B),
-                static_cast<uint32_t>(boff >> 2),
-                mats[i].y_f32_offset,
-                mats[i].y_stride_m
-            };
-            vk->cmd_dispatch(pipe_8l, 0, &pc, static_cast<uint32_t>(sizeof(PushArgs)),
-                             static_cast<uint32_t>(mats[i].M / 64), gy, 1);
+
+            const uint32_t gx = static_cast<uint32_t>(mats[i].M / 64);
+
+            if (!use_split_dispatch) {
+                PushArgs pc{
+                    static_cast<uint32_t>(mats[i].M),
+                    ng,
+                    static_cast<uint32_t>(B),
+                    static_cast<uint32_t>(boff >> 2),
+                    mats[i].y_f32_offset + y_slot_add,
+                    mats[i].y_stride_m,
+                    0
+                };
+
+                vk->cmd_dispatch(
+                    pipe_8l, 0, &pc,
+                    static_cast<uint32_t>(sizeof(PushArgs)),
+                    gx, gy, 1);
+            } else {
+                const uint32_t full_blocks = static_cast<uint32_t>(B / 64);
+                const uint32_t remainder = static_cast<uint32_t>(B % 64);
+
+                if (full_blocks > 0) {
+                    PushArgs pc_full{
+                        static_cast<uint32_t>(mats[i].M),
+                        ng,
+                        static_cast<uint32_t>(B),
+                        static_cast<uint32_t>(boff >> 2),
+                        mats[i].y_f32_offset + y_slot_add,
+                        mats[i].y_stride_m,
+                        0
+                    };
+
+                    vk->cmd_dispatch(
+                        pipe_8l, 0, &pc_full,
+                        static_cast<uint32_t>(sizeof(PushArgs)),
+                        gx, full_blocks, 1);
+                }
+
+                if (remainder > 0) {
+                    const uint32_t partial_offset = full_blocks * 64;
+
+                    PushArgs pc_partial{
+                        static_cast<uint32_t>(mats[i].M),
+                        ng,
+                        static_cast<uint32_t>(B),
+                        static_cast<uint32_t>(boff >> 2),
+                        mats[i].y_f32_offset + y_slot_add,
+                        mats[i].y_stride_m,
+                        partial_offset
+                    };
+
+                    vk->cmd_dispatch(
+                        pipe_8l_pred, 0, &pc_partial,
+                        static_cast<uint32_t>(sizeof(PushArgs)),
+                        gx, 1, 1);
+                }
+            }
         }
         vk->end_and_submit_batch();
     }
@@ -1096,7 +1261,8 @@ struct IgpuA2PrefillEngine {
                 static_cast<uint32_t>(B),
                 static_cast<uint32_t>(boff >> 2),
                 mats[i].y_f32_offset,
-                mats[i].y_stride_m
+                mats[i].y_stride_m,
+                  0
             };
             vk->cmd_dispatch(pipe, 0, &pc, static_cast<uint32_t>(sizeof(PushArgs)),
                              static_cast<uint32_t>(mats[i].M / 32), 1, 1);
@@ -1104,7 +1270,10 @@ struct IgpuA2PrefillEngine {
         vk->end_and_submit_batch();
     }
 
-    const float *y_f32_ptr() const noexcept { return static_cast<const float *>(y_f32_uma.mapped); }
+    const float *y_f32_ptr(int y_slot = 0) const noexcept {
+        return static_cast<const float *>(y_f32_uma.mapped) +
+               static_cast<std::size_t>(y_slot) * static_cast<std::size_t>(MAX_B) * MAX_Y_ELEMS;
+    }
 };
 
 } // namespace n100

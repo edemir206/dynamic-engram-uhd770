@@ -16,15 +16,18 @@ class AlignedBuffer {
 public:
     AlignedBuffer() = default;
 
-    explicit AlignedBuffer(std::size_t count, bool use_hugepage = true) : count_(count) {
+    explicit AlignedBuffer(std::size_t count, bool use_hugepage = true,
+                           std::size_t requested_alignment = 64ULL) : count_(count) {
         static_assert(std::is_trivially_copyable_v<T>, "AlignedBuffer requires trivially copyable T");
         if (count == 0) return;
-        const std::size_t max_align = use_hugepage ? (2ULL * 1024ULL * 1024ULL) : 64ULL;
+        const std::size_t min_align = requested_alignment > 64ULL ? requested_alignment : 64ULL;
+        const std::size_t max_align = use_hugepage ? (2ULL * 1024ULL * 1024ULL) : min_align;
         if (count > (SIZE_MAX - max_align) / sizeof(T)) {
             throw std::bad_alloc();
         }
         const std::size_t bytes = count * sizeof(T);
-        const std::size_t align = (use_hugepage && bytes >= 65536) ? (2ULL * 1024ULL * 1024ULL) : 64ULL;
+        const std::size_t align = (use_hugepage && bytes >= 65536)
+            ? (2ULL * 1024ULL * 1024ULL) : min_align;
         const std::size_t alloc_bytes = ((bytes + align - 1) / align) * align;
         void *ptr = nullptr;
         if (posix_memalign(&ptr, align, alloc_bytes) != 0 || ptr == nullptr) {

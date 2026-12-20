@@ -4,6 +4,7 @@
 #include "kernel_tans_gfni.hpp"
 #include "memory_allocator.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <condition_variable>
@@ -78,6 +79,7 @@ public:
     // (eliminates per-layer/per-token std::thread clone() + join() overhead!).
     void submit_batch(const std::vector<IoReadReq> &reqs) {
         wait_batch();
+        batch_reqs_count_ = reqs.size();
         if (reqs.empty()) return;
         if (using_io_uring) {
             if (reqs.size() <= sq_entries_) {
@@ -147,6 +149,44 @@ public:
         } else {
             std::unique_lock<std::mutex> lk(mu_);
             done_cv_.wait(lk, [this]() { return active_workers_ == 0; });
+        }
+        batch_reqs_count_ = 0;
+    }
+
+    // Streamed completion wait: returns completed request indices (user_data) from the
+    // current batch, blocking only until at least min_complete are returned (or the batch ends).
+    // Enables overlapping cold-expert compute with still-in-flight O_DIRECT reads.
+    void wait_some_batch(std::size_t min_complete, std::vector<int> &out) {
+        out.clear();
+        if (using_io_uring) {
+            if (uring_pending_ == 0) return;
+            if (min_complete < 1) min_complete = 1;
+            unsigned head = *cq_head_;
+            const unsigned cmask = *cq_mask_;
+            auto drain = [&]() {
+                const unsigned ctail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
+                while (head != ctail) {
+                    const struct io_uring_cqe &cqe = cqes_[head & cmask];
+                    out.push_back(static_cast<int>(cqe.user_data));
+                    head++;
+                    uring_pending_--;
+                }
+                __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
+            };
+            drain();
+            while (out.size() < min_complete && uring_pending_ > 0) {
+                const unsigned want = static_cast<unsigned>(
+                    std::min(min_complete - out.size(), uring_pending_));
+                syscall(__NR_io_uring_enter, ring_fd_, 0U, want,
+                        IORING_ENTER_GETEVENTS, nullptr, 0);
+                drain();
+            }
+        } else {
+            if (batch_reqs_count_ == 0) return;
+            const std::size_t n = batch_reqs_count_;
+            wait_batch();
+            out.resize(n);
+            for (std::size_t i = 0; i < n; ++i) out[i] = static_cast<int>(i);
         }
     }
 
@@ -268,6 +308,7 @@ private:
     bool uring_active_ = false;
     unsigned sq_entries_ = 0;
     std::size_t uring_pending_ = 0;
+    std::size_t batch_reqs_count_ = 0; // fallback pread-pool streaming bookkeeping
     // multi-QD pread pool state
     std::vector<std::thread> workers_;
     std::mutex mu_;

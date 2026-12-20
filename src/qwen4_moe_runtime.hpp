@@ -24,7 +24,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <condition_variable>
+#include <exception>
 #include <fcntl.h>
+#include <mutex>
+#include <thread>
 #include <immintrin.h>
 #include <memory>
 #include <omp.h>
@@ -39,6 +43,16 @@
 namespace n100 {
 
 enum class Qwen4RunMode { NATIVE_GGUF, SSD_CACHE };
+
+struct Qwen4PrefillPipeline {
+    std::mutex cv_mu;
+    std::condition_variable cv;
+    int done_layers_a = 0;
+    int state_layers_a = 0; // chunk A attention state ready for layer l (early signal before MoE)
+    std::exception_ptr error;
+    std::mutex gpu_mu;
+    std::mutex moe_mu;
+};
 
 struct Qwen4StepStats {
     double total_ms = 0.0;
@@ -89,7 +103,7 @@ struct Qwen4LayerRefs {
     const uint8_t *attn_qkv_gate = nullptr; uint32_t t_qkv_gate = 0;
     const uint8_t *ssm_ba        = nullptr; uint32_t t_ssm_ba   = 0;
     const uint8_t *ssm_out       = nullptr; uint32_t t_ssm_out  = 0;
-    std::vector<float> ssm_conv1d, ssm_a, ssm_dt_bias, ssm_norm;
+    std::vector<float> ssm_conv1d, ssm_conv1d_t, ssm_a, ssm_dt_bias, ssm_norm;
     std::vector<uint8_t> ssm_ba_ram;
 
     // QSA Attention (10 layers)
@@ -156,6 +170,8 @@ struct Qwen4MoeRuntime {
     static constexpr int QSA_TOP_K = 2048;
     static constexpr int QSA_IDX_H = 4;
     static constexpr int QSA_IDX_DIM = 128;
+    static constexpr int MAX_THREADS = 8; // online host threads supported by per-thread scratch (4 P-cores x SMT2)
+    static constexpr int COLD_WAVE = 48;  // async O_DIRECT cold-expert window (hidden under shared+hot CPU compute)
 
     const GgufModelFile *gguf_ptr = nullptr;
     Qwen4RunMode mode = Qwen4RunMode::NATIVE_GGUF;
@@ -276,6 +292,12 @@ struct Qwen4MoeRuntime {
     AlignedBuffer<float>    last_trunk_h;            // [HC_DIM] trunk residual after blk.39
     AlignedBuffer<float>    batch_h_nextn[MAX_VB];   // [8][HC_DIM] trunk residuals for batch tokens
     std::vector<float>      batch_logits[MAX_VB + 2];// [0..7] target verify, [8] MTP d_1, [9] MTP d_2
+    int32_t                 draft_topk_best_id = 0;
+    float                   draft_topk_best_conf = 1.0f;
+    bool                    lm_batch_argmax_only = false;
+    int32_t                 lm_batch_argmax[MAX_VB]{};
+    bool                    lm_single_argmax_only = false;
+    int32_t                 lm_single_argmax = 0;
     // Wave 10C/10D: DFlash2 5-layer target hidden state capture ([19, 23, 27, 31, 35], 5 x 2048 = 10240 floats/tok)
     Qwen4DFlash2Engine      dflash2;
     bool                    capture_dflash_aux = false;
@@ -290,10 +312,59 @@ struct Qwen4MoeRuntime {
     // Scratch buffers (zero heap allocation inside decode hot loop)
     AlignedBuffer<float> res_hc, mixed_x, blk_out, qkv_buf, z_buf, dn_out, q_full, k_buf, v_buf, attn_out;
     AlignedBuffer<float> moe_acc, sh_g_out, sh_u_out, sh_mid, sh_out, ple_emb, logits;
+    AlignedBuffer<float> moe_terms; // [MAX_VB * (TOP_K+1) * D_MODEL] canonical MoE slots
     A24LTile256Activation act_8192, act_256, act_2048, act_4096, act_512;
     A24LTile256Activation bact_2048[MAX_VB], bact_4096[MAX_VB];
-    A24LTile256Activation thread_bact_512[4][MAX_VB]; // persistent per-thread batched 512 activations (0 allocs in hot loop!)
+    A24LTile256Activation thread_bact_512[MAX_THREADS][MAX_VB]; // persistent per-thread batched 512 activations (0 allocs in hot loop!)
     std::vector<A24LTile256Activation> thread_act_512;
+
+    static void router_gemm_q8_fused(
+        const uint8_t *w_base, const float *x_flat, int B, float *y_flat,
+        int M, int K, int num_threads, BlockQ8_0 *xq_buf) {
+        const int nb = K / 32;
+        const std::size_t row_bytes = static_cast<std::size_t>(nb) * Q8_0_BLOCK_BYTES;
+        #pragma omp parallel num_threads(num_threads) if (num_threads > 1 && M >= 16)
+        {
+            #pragma omp for schedule(static)
+            for (int b = 0; b < B; ++b) {
+                quantize_row_q8_0_fast(x_flat + static_cast<std::size_t>(b) * static_cast<std::size_t>(K),
+                                       xq_buf + static_cast<std::size_t>(b) * static_cast<std::size_t>(nb), K);
+            }
+            const BlockQ8_0 *xqs[4];
+            #pragma omp for schedule(static)
+            for (int m = 0; m < M; ++m) {
+                const uint8_t *row = w_base + static_cast<std::size_t>(m) * row_bytes;
+                int b0 = 0;
+                for (; b0 + 4 <= B; b0 += 4) {
+                    for (int j = 0; j < 4; ++j)
+                        xqs[j] = xq_buf + static_cast<std::size_t>(b0 + j) * static_cast<std::size_t>(nb);
+                    float tmp[4];
+                    vec_dot_q8_0_q8_0_vnni_xB<4>(row, xqs, K, tmp);
+                    for (int j = 0; j < 4; ++j)
+                        y_flat[static_cast<std::size_t>(b0 + j) * static_cast<std::size_t>(M) + m] = tmp[j];
+                }
+                const int rem = B - b0;
+                if (rem == 3) {
+                    for (int j = 0; j < 3; ++j)
+                        xqs[j] = xq_buf + static_cast<std::size_t>(b0 + j) * static_cast<std::size_t>(nb);
+                    float tmp[3];
+                    vec_dot_q8_0_q8_0_vnni_xB<3>(row, xqs, K, tmp);
+                    for (int j = 0; j < 3; ++j)
+                        y_flat[static_cast<std::size_t>(b0 + j) * static_cast<std::size_t>(M) + m] = tmp[j];
+                } else if (rem == 2) {
+                    for (int j = 0; j < 2; ++j)
+                        xqs[j] = xq_buf + static_cast<std::size_t>(b0 + j) * static_cast<std::size_t>(nb);
+                    float tmp[2];
+                    vec_dot_q8_0_q8_0_vnni_xB<2>(row, xqs, K, tmp);
+                    for (int j = 0; j < 2; ++j)
+                        y_flat[static_cast<std::size_t>(b0 + j) * static_cast<std::size_t>(M) + m] = tmp[j];
+                } else if (rem == 1) {
+                    y_flat[static_cast<std::size_t>(b0) * static_cast<std::size_t>(M) + m] =
+                        vec_dot_q8_0_q8_0_vnni(row, xq_buf + static_cast<std::size_t>(b0) * static_cast<std::size_t>(nb), K);
+                }
+            }
+        }
+    }
 
     static double now_ms() noexcept {
         struct timespec ts{};
@@ -501,9 +572,9 @@ struct Qwen4MoeRuntime {
         return n_prop;
     }
 
-    bool enable_mtp(int cap_exps = 128) {
+    bool enable_mtp(int cap_exps = 128, const std::string &q4_cache_path = std::string()) {
         if (!gguf_ptr) return false;
-        if (!mtp.load_from_gguf(*gguf_ptr, max_seq_len, rms_eps, rope_cos.data(), rope_sin.data(), num_threads, cap_exps)) {
+        if (!mtp.load_from_gguf(*gguf_ptr, max_seq_len, rms_eps, rope_cos.data(), rope_sin.data(), num_threads, cap_exps, q4_cache_path)) {
             return false;
         }
         ensure_batch_verify_buffers();
@@ -561,7 +632,7 @@ struct Qwen4MoeRuntime {
 
     void bind_gguf_metadata(const GgufModelFile &gguf, const std::string &engram_path, int threads, int max_seq) {
         gguf_ptr = &gguf;
-        num_threads = threads;
+        num_threads = std::clamp(threads, 1, MAX_THREADS);
         max_seq_len = max_seq;
         vocab_size = static_cast<int>(gguf.vocab.size());
         rope_theta = gguf.rope_theta;
@@ -593,7 +664,9 @@ struct Qwen4MoeRuntime {
             const std::string dec = gguf.decode_token(i);
             if (is_latin_pl_code_token(dec)) {
                 active_vocab_ids.push_back(i);
-                if (i < 65536 || dec.size() <= 3 || has_polish_diacritic(dec)) {
+                bool ascii_tok = true;
+                for (unsigned char ch : dec) { if (ch >= 0x80) { ascii_tok = false; break; } }
+                if (i < 65536 || dec.size() <= 3 || has_polish_diacritic(dec) || ascii_tok) {
                     draft_vocab_ids.push_back(i);
                 }
             }
@@ -713,6 +786,14 @@ struct Qwen4MoeRuntime {
                 L.ssm_ba_ram.resize(bab); std::memcpy(L.ssm_ba_ram.data(), L.ssm_ba, bab);
 
                 L.ssm_conv1d.resize(4ULL * 8192ULL); std::memcpy(L.ssm_conv1d.data(), gguf.tensor_ptr(p + "ssm_conv1d.weight"), 4ULL * 8192ULL * sizeof(float));
+                L.ssm_conv1d_t.resize(4ULL * 8192ULL);
+                for (int c = 0; c < 8192; ++c) {
+                    const float *cw = L.ssm_conv1d.data() + static_cast<std::size_t>(c) * 4ULL;
+                    L.ssm_conv1d_t[0ULL * 8192ULL + static_cast<std::size_t>(c)] = cw[0];
+                    L.ssm_conv1d_t[1ULL * 8192ULL + static_cast<std::size_t>(c)] = cw[1];
+                    L.ssm_conv1d_t[2ULL * 8192ULL + static_cast<std::size_t>(c)] = cw[2];
+                    L.ssm_conv1d_t[3ULL * 8192ULL + static_cast<std::size_t>(c)] = cw[3];
+                }
                 L.ssm_a.resize(DN_V_HEADS);          std::memcpy(L.ssm_a.data(),      gguf.tensor_ptr(p + "ssm_a"),             DN_V_HEADS * sizeof(float));
                 L.ssm_dt_bias.resize(DN_V_HEADS);    std::memcpy(L.ssm_dt_bias.data(),gguf.tensor_ptr(p + "ssm_dt.bias"),       DN_V_HEADS * sizeof(float));
                 L.ssm_norm.resize(DN_HDIM);          std::memcpy(L.ssm_norm.data(),   gguf.tensor_ptr(p + "ssm_norm.weight"),   DN_HDIM * sizeof(float));
@@ -769,13 +850,14 @@ struct Qwen4MoeRuntime {
         v_buf    = AlignedBuffer<float>(512, false);
         attn_out = AlignedBuffer<float>(4096, false);
         moe_acc  = AlignedBuffer<float>(D_MODEL, false);
+        moe_terms = AlignedBuffer<float>(static_cast<std::size_t>(MAX_VB) * (TOP_K + 1) * D_MODEL, false);
         sh_g_out = AlignedBuffer<float>(MOE_INTER, false);
         sh_u_out = AlignedBuffer<float>(MOE_INTER, false);
         sh_mid   = AlignedBuffer<float>(MOE_INTER, false);
         sh_out   = AlignedBuffer<float>(D_MODEL, false);
         ple_emb  = AlignedBuffer<float>(D_MODEL, false);
         logits   = AlignedBuffer<float>(static_cast<std::size_t>(vocab_size), false);
-        thread_act_512.resize(static_cast<std::size_t>(std::max(num_threads, 4)));
+        thread_act_512.resize(static_cast<std::size_t>(MAX_THREADS));
 
         constexpr int HALF_ROPE = ROPE_DIM / 2;
         rope_cos.resize(static_cast<std::size_t>(max_seq_len) * HALF_ROPE);
@@ -936,10 +1018,10 @@ struct Qwen4MoeRuntime {
             }
         }
 
-        cold_io = std::make_unique<DeltaIoEngine>(cache.direct_fd, 16);
+        cold_io = std::make_unique<DeltaIoEngine>(cache.direct_fd, 32);
         cold_rx_bufs.clear();
         const std::size_t max_eb = static_cast<std::size_t>(cache.max_expert_bytes());
-        for (int i = 0; i < 16; ++i) cold_rx_bufs.emplace_back(max_eb, false);
+        for (int i = 0; i < COLD_WAVE; ++i) cold_rx_bufs.emplace_back(max_eb, false, 4096ULL);
     }
 
     void promote_expert_2q_lru(Qwen4LayerRefs &L, int l, int eid, const uint8_t *src_blob) noexcept {
@@ -961,6 +1043,33 @@ struct Qwen4MoeRuntime {
         L.slot_hits[static_cast<std::size_t>(victim)] = 1;
         const std::size_t eb = static_cast<std::size_t>(cache.layer_expert_bytes(l));
         std::memcpy(hot_exp_ram[static_cast<std::size_t>(l)].data() + static_cast<std::size_t>(victim) * eb, src_blob, eb);
+    }
+
+    // Zero-copy cold ingest helpers: claim an evictable hot slot BEFORE issuing O_DIRECT so the
+    // NVMe read lands directly in Hugepage hot RAM (no cold_rx_bufs -> hot slot memcpy).
+    int pick_hot_victim(const Qwen4LayerRefs &L, const bool *avoid_slot) const noexcept {
+        if (!pinned_hot_ram || hot_experts_per_layer <= 0) return -1;
+        int victim = -1;
+        uint32_t best_sc = 0xFFFFFFFFU;
+        for (int s = 0; s < hot_experts_per_layer; ++s) {
+            const auto us = static_cast<std::size_t>(s);
+            if (L.slot_pinned[us]) continue;
+            if (avoid_slot && avoid_slot[us]) continue;
+            const uint32_t sc = L.slot_last_used[us] +
+                                static_cast<uint32_t>(std::min<uint16_t>(L.slot_hits[us], 16)) * 6U;
+            if (sc < best_sc) { best_sc = sc; victim = s; }
+        }
+        return victim;
+    }
+
+    void assign_hot_slot(Qwen4LayerRefs &L, int slot, int eid) noexcept {
+        const auto us = static_cast<std::size_t>(slot);
+        const int evicted = static_cast<int>(L.slot_to_exp[us]);
+        if (evicted != eid) L.exp_to_slot[static_cast<std::size_t>(evicted)] = -1;
+        L.slot_to_exp[us] = static_cast<uint16_t>(eid);
+        L.exp_to_slot[static_cast<std::size_t>(eid)] = static_cast<int16_t>(slot);
+        L.slot_last_used[us] = ++L.lru_clock;
+        L.slot_hits[us] = 1;
     }
 
     // Fast A2-8L Hyper-Connection Mix in SSD_CACHE mode (10.6 ms/tok faster than Q8_0!)
@@ -1097,15 +1206,13 @@ struct Qwen4MoeRuntime {
             const double td0 = now_ms();
             if (!L.is_full_attn) {
                 // ---- Gated DeltaNet (30 layers, Qwen4 exact sigmoid output gate!) ----
+                // One persistent OpenMP team per DeltaNet layer fuses projections (cache mode),
+                // conv1d, Q/K norm, recurrence and ssm_out prepare+GEMM.
                 if (mode == Qwen4RunMode::NATIVE_GGUF) {
                     alignas(32) float qkvz[12288];
                     gemv_ggml_avx2(L.attn_qkv_gate, L.t_qkv_gate, mixed_x.data(), qkvz, 12288, D_MODEL, num_threads);
                     std::memcpy(qkv_buf.data(), qkvz, 8192 * sizeof(float));
                     std::memcpy(z_buf.data(), qkvz + 8192, 4096 * sizeof(float));
-                } else {
-                    prepare_a2_4l_tile256_act(mixed_x.data(), D_MODEL, true, q4_layer_seed(l, 0), act_2048, sq->inv_s_attn);
-                    gemv_a2_8l_tile256_raw(L.c_attn_qkv,  8192, D_MODEL, act_2048, qkv_buf.data(), num_threads);
-                    gemv_a2_8l_tile256_raw(L.c_attn_gate, 4096, D_MODEL, act_2048, z_buf.data(),   num_threads);
                 }
                 alignas(32) float ba_raw[64];
                 gemv_ggml_avx2(L.ssm_ba_ram.data(), L.t_ssm_ba, mixed_x.data(), ba_raw, 64, D_MODEL, 1);
@@ -1114,69 +1221,133 @@ struct Qwen4MoeRuntime {
                 float *cs0 = dn_conv_state.data() + static_cast<std::size_t>(dli) * 3ULL * 8192ULL;
                 float *cs1 = cs0 + 8192;
                 float *cs2 = cs0 + 16384;
-                for (int c = 0; c < 8192; ++c) {
-                    const float cur = qkv_buf[c];
-                    const float *cw = L.ssm_conv1d.data() + static_cast<std::size_t>(c) * 4ULL;
-                    const float acc = cw[0] * cs0[c] + cw[1] * cs1[c] + cw[2] * cs2[c] + cw[3] * cur;
-                    cs0[c] = cs1[c]; cs1[c] = cs2[c]; cs2[c] = cur;
-                    qkv_buf[c] = q4_silu(acc);
-                }
-                float *Q_base = qkv_buf.data(), *K_base = qkv_buf.data() + 2048, *V_base = qkv_buf.data() + 4096;
-                for (int h = 0; h < DN_QK_HEADS; ++h) {
-                    float *qh = Q_base + h * DN_HDIM, *kh = K_base + h * DN_HDIM;
-                    double nq = 0.0, nk = 0.0;
-                    for (int d = 0; d < DN_HDIM; ++d) { nq += qh[d] * qh[d]; nk += kh[d] * kh[d]; }
-                    const float iq = DN_Q_SCALE / static_cast<float>(std::sqrt(nq + static_cast<double>(rms_eps)));
-                    const float ik = 1.0f / static_cast<float>(std::sqrt(nk + static_cast<double>(rms_eps)));
-                    for (int d = 0; d < DN_HDIM; ++d) { qh[d] *= iq; kh[d] *= ik; }
-                }
-
+                const bool fuse_cache = (mode != Qwen4RunMode::NATIVE_GGUF);
+                const bool fuse_ssm = fuse_cache && (calib_max == nullptr);
                 uint16_t *S_layer = dn_state.data() + static_cast<std::size_t>(dli) * DN_V_HEADS * 16384ULL;
-                #pragma omp parallel for schedule(static) num_threads(num_threads)
-                for (int vh = 0; vh < DN_V_HEADS; ++vh) {
-                    const int qkh = vh % DN_QK_HEADS;
-                    const float *qh = Q_base + qkh * DN_HDIM, *kh = K_base + qkh * DN_HDIM;
-                    const float *vh_p = V_base + vh * DN_HDIM, *zh = z_buf.data() + vh * DN_HDIM;
-                    float *oh = dn_out.data() + vh * DN_HDIM;
-                    uint16_t *S = S_layer + static_cast<std::size_t>(vh) * 16384ULL;
-                    const float beta  = q4_sigmoid(ba_raw[vh]);
-                    const float alpha = ba_raw[DN_V_HEADS + vh];
-                    const float sp = (alpha + L.ssm_dt_bias[vh] > 20.0f) ? (alpha + L.ssm_dt_bias[vh]) : std::log1p(std::exp(alpha + L.ssm_dt_bias[vh]));
-                    const float decay = std::exp(L.ssm_a[vh] * sp);
-                    const __m256 vdec = _mm256_set1_ps(decay);
-                    alignas(32) float sr_f[DN_HDIM];
-                    for (int r = 0; r < DN_HDIM; ++r) {
-                        uint16_t *Sr = S + static_cast<std::size_t>(r) * DN_HDIM;
-                        __m256 mkv = _mm256_setzero_ps();
-                        for (int c = 0; c < DN_HDIM; c += 8) {
-                            const __m256 sv = _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(Sr + c))), vdec);
-                            _mm256_store_ps(sr_f + c, sv);
-                            mkv = _mm256_fmadd_ps(sv, _mm256_loadu_ps(kh + c), mkv);
+
+                #pragma omp parallel num_threads(num_threads)
+                {
+                    if (fuse_cache) {
+                        #pragma omp single
+                        {
+                            prepare_a2_4l_tile256_act(mixed_x.data(), D_MODEL, true, q4_layer_seed(l, 0), act_2048, sq->inv_s_attn);
                         }
-                        const float delta = beta * (vh_p[r] - hsum256_ps_qk(mkv));
-                        const __m256 vdel = _mm256_set1_ps(delta);
-                        __m256 mo = _mm256_setzero_ps();
-                        for (int c = 0; c < DN_HDIM; c += 8) {
-                            const __m256 sv = _mm256_fmadd_ps(vdel, _mm256_loadu_ps(kh + c), _mm256_load_ps(sr_f + c));
-                            _mm_storeu_si128(reinterpret_cast<__m128i *>(Sr + c), _mm256_cvtps_ph(sv, _MM_FROUND_TO_NEAREST_INT));
-                            mo = _mm256_fmadd_ps(sv, _mm256_loadu_ps(qh + c), mo);
+                        constexpr int n_rb_qkv = 8192 / 16;
+                        constexpr int n_rb_gate = 4096 / 16;
+                        #pragma omp for schedule(static)
+                        for (int idx = 0; idx < n_rb_qkv + n_rb_gate; ++idx) {
+                            if (idx < n_rb_qkv) {
+                                gemv_a2_8l_tile256_one_rb(L.c_attn_qkv, idx, n_rb_qkv, D_MODEL, act_2048, qkv_buf.data());
+                            } else {
+                                gemv_a2_8l_tile256_one_rb(L.c_attn_gate, idx - n_rb_qkv, n_rb_gate, D_MODEL, act_2048, z_buf.data());
+                            }
                         }
-                        oh[r] = hsum256_ps_qk(mo);
                     }
-                    // Qwen4 exact gated norm: rms_norm(oh, ssm_norm) * sigmoid(z) (NOT silu!)
-                    q4_rms_norm_vec(oh, L.ssm_norm.data(), oh, DN_HDIM, rms_eps);
-                    for (int r = 0; r < DN_HDIM; ++r) oh[r] *= q4_sigmoid(zh[r]);
+
+                    // Parallel causal conv1d (256-channel strips) + state update
+                    #pragma omp for schedule(static)
+                    for (int c0 = 0; c0 < 8192; c0 += 256) {
+                        alignas(32) float s0[256], s1[256], s2[256];
+                        std::memcpy(s0, cs0 + c0, 256 * sizeof(float));
+                        std::memcpy(s1, cs1 + c0, 256 * sizeof(float));
+                        std::memcpy(s2, cs2 + c0, 256 * sizeof(float));
+                        const float *tw0 = L.ssm_conv1d_t.data();
+                        const float *tw1 = tw0 + 8192;
+                        const float *tw2 = tw1 + 8192;
+                        const float *tw3 = tw2 + 8192;
+                        for (int i = 0; i < 256; i += 8) {
+                            const int off = c0 + i;
+                            const __m256 cur = _mm256_loadu_ps(qkv_buf.data() + off);
+                            const __m256 v0 = _mm256_load_ps(s0 + i);
+                            const __m256 v1 = _mm256_load_ps(s1 + i);
+                            const __m256 v2 = _mm256_load_ps(s2 + i);
+                            __m256 acc = _mm256_mul_ps(_mm256_loadu_ps(tw1 + off), v1);
+                            acc = _mm256_fmadd_ps(_mm256_loadu_ps(tw0 + off), v0, acc);
+                            acc = _mm256_fmadd_ps(_mm256_loadu_ps(tw2 + off), v2, acc);
+                            acc = _mm256_fmadd_ps(_mm256_loadu_ps(tw3 + off), cur, acc);
+                            _mm256_store_ps(s0 + i, v1);
+                            _mm256_store_ps(s1 + i, v2);
+                            _mm256_store_ps(s2 + i, cur);
+                            _mm256_storeu_ps(qkv_buf.data() + off, q4_silu_avx2(acc));
+                        }
+                        std::memcpy(cs0 + c0, s0, 256 * sizeof(float));
+                        std::memcpy(cs1 + c0, s1, 256 * sizeof(float));
+                        std::memcpy(cs2 + c0, s2, 256 * sizeof(float));
+                    }
+
+                    float *Q_base = qkv_buf.data(), *K_base = qkv_buf.data() + 2048, *V_base = qkv_buf.data() + 4096;
+                    #pragma omp for schedule(static)
+                    for (int h = 0; h < DN_QK_HEADS; ++h) {
+                        float *qh = Q_base + h * DN_HDIM, *kh = K_base + h * DN_HDIM;
+                        double nq = 0.0, nk = 0.0;
+                        for (int d = 0; d < DN_HDIM; ++d) { nq += qh[d] * qh[d]; nk += kh[d] * kh[d]; }
+                        const float iq = DN_Q_SCALE / static_cast<float>(std::sqrt(nq + static_cast<double>(rms_eps)));
+                        const float ik = 1.0f / static_cast<float>(std::sqrt(nk + static_cast<double>(rms_eps)));
+                        for (int d = 0; d < DN_HDIM; ++d) { qh[d] *= iq; kh[d] *= ik; }
+                    }
+
+                    #pragma omp for schedule(static)
+                    for (int vh = 0; vh < DN_V_HEADS; ++vh) {
+                        const int qkh = vh % DN_QK_HEADS;
+                        const float *qh = Q_base + qkh * DN_HDIM, *kh = K_base + qkh * DN_HDIM;
+                        const float *vh_p = V_base + vh * DN_HDIM, *zh = z_buf.data() + vh * DN_HDIM;
+                        float *oh = dn_out.data() + vh * DN_HDIM;
+                        uint16_t *S = S_layer + static_cast<std::size_t>(vh) * 16384ULL;
+                        const float beta  = q4_sigmoid(ba_raw[vh]);
+                        const float alpha = ba_raw[DN_V_HEADS + vh];
+                        const float sp = (alpha + L.ssm_dt_bias[vh] > 20.0f) ? (alpha + L.ssm_dt_bias[vh]) : std::log1p(std::exp(alpha + L.ssm_dt_bias[vh]));
+                        const float decay = std::exp(L.ssm_a[vh] * sp);
+                        const __m256 vdec = _mm256_set1_ps(decay);
+                        alignas(32) float sr_f[DN_HDIM];
+                        for (int r = 0; r < DN_HDIM; ++r) {
+                            uint16_t *Sr = S + static_cast<std::size_t>(r) * DN_HDIM;
+                            __m256 mkv = _mm256_setzero_ps();
+                            for (int c = 0; c < DN_HDIM; c += 8) {
+                                const __m256 sv = _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(Sr + c))), vdec);
+                                _mm256_store_ps(sr_f + c, sv);
+                                mkv = _mm256_fmadd_ps(sv, _mm256_loadu_ps(kh + c), mkv);
+                            }
+                            const float delta = beta * (vh_p[r] - hsum256_ps_qk(mkv));
+                            const __m256 vdel = _mm256_set1_ps(delta);
+                            __m256 mo = _mm256_setzero_ps();
+                            for (int c = 0; c < DN_HDIM; c += 8) {
+                                const __m256 sv = _mm256_fmadd_ps(vdel, _mm256_loadu_ps(kh + c), _mm256_load_ps(sr_f + c));
+                                _mm_storeu_si128(reinterpret_cast<__m128i *>(Sr + c), _mm256_cvtps_ph(sv, _MM_FROUND_TO_NEAREST_INT));
+                                mo = _mm256_fmadd_ps(sv, _mm256_loadu_ps(qh + c), mo);
+                            }
+                            oh[r] = hsum256_ps_qk(mo);
+                        }
+                        // Qwen4 exact gated norm: rms_norm(oh, ssm_norm) * sigmoid(z) (NOT silu!)
+                        q4_rms_norm_vec(oh, L.ssm_norm.data(), oh, DN_HDIM, rms_eps);
+                        for (int r = 0; r < DN_HDIM; r += 8) {
+                            _mm256_storeu_ps(oh + r, _mm256_mul_ps(_mm256_loadu_ps(oh + r), q4_sigmoid_avx2(_mm256_loadu_ps(zh + r))));
+                        }
+                    }
+
+                    if (fuse_ssm) {
+                        #pragma omp single
+                        {
+                            prepare_a2_4l_tile256_act(dn_out.data(), 4096, true, q4_layer_seed(l, 1), act_4096, sq->inv_s_out);
+                        }
+                        constexpr int n_rb_out = D_MODEL / 16;
+                        #pragma omp for schedule(static)
+                        for (int rb = 0; rb < n_rb_out; ++rb) {
+                            gemv_a2_8l_tile256_one_rb(L.c_ssm_out, rb, n_rb_out, 4096, act_4096, blk_out.data());
+                        }
+                    }
                 }
 
                 if (calib_max) {
                     for (int i = 0; i < 4096; ++i)
                         (*calib_max)[l].inv_s_out[i] = std::max((*calib_max)[l].inv_s_out[i], std::fabs(dn_out[i]));
                 }
-                if (mode == Qwen4RunMode::NATIVE_GGUF) {
-                    gemv_ggml_avx2(L.ssm_out, L.t_ssm_out, dn_out.data(), blk_out.data(), D_MODEL, 4096, num_threads);
-                } else {
-                    prepare_a2_4l_tile256_act(dn_out.data(), 4096, true, q4_layer_seed(l, 1), act_4096, sq->inv_s_out);
-                    gemv_a2_8l_tile256_raw(L.c_ssm_out, D_MODEL, 4096, act_4096, blk_out.data(), num_threads);
+                if (!fuse_ssm) {
+                    if (mode == Qwen4RunMode::NATIVE_GGUF) {
+                        gemv_ggml_avx2(L.ssm_out, L.t_ssm_out, dn_out.data(), blk_out.data(), D_MODEL, 4096, num_threads);
+                    } else {
+                        prepare_a2_4l_tile256_act(dn_out.data(), 4096, true, q4_layer_seed(l, 1), act_4096, sq->inv_s_out);
+                        gemv_a2_8l_tile256_raw(L.c_ssm_out, D_MODEL, 4096, act_4096, blk_out.data(), num_threads);
+                    }
                 }
             } else {
                 // ---- Qwen Sparse Attention (QSA, 10 layers) ----
@@ -1185,92 +1356,109 @@ struct Qwen4MoeRuntime {
                     gemv_ggml_avx2(L.attn_q, L.t_q, mixed_x.data(), q_full.data(), 8192, D_MODEL, num_threads);
                     gemv_ggml_avx2(L.attn_k, L.t_k, mixed_x.data(), k_buf.data(),  512,  D_MODEL, num_threads);
                     gemv_ggml_avx2(L.attn_v, L.t_v, mixed_x.data(), v_buf.data(),  512,  D_MODEL, num_threads);
-                } else {
-                    prepare_a2_4l_tile256_act(mixed_x.data(), D_MODEL, true, q4_layer_seed(l, 0), act_2048, sq->inv_s_attn);
-                    gemv_a2_8l_tile256_raw(L.c_attn_q, 8192, D_MODEL, act_2048, q_full.data(), num_threads);
-                    gemv_a2_8l_tile256_raw(L.c_attn_k, 512,  D_MODEL, act_2048, k_buf.data(),  num_threads);
-                    gemv_a2_8l_tile256_raw(L.c_attn_v, 512,  D_MODEL, act_2048, v_buf.data(),  num_threads);
                 }
                 alignas(32) float q_cur[4096], g_cur[4096];
-                for (int h = 0; h < GQA_Q_HEADS; ++h) {
-                    const float *src = q_full.data() + static_cast<std::size_t>(h) * 512ULL;
-                    q4_rms_norm_vec(src, L.attn_q_norm.data(), q_cur + h * GQA_HDIM, GQA_HDIM, rms_eps);
-                    std::memcpy(g_cur + h * GQA_HDIM, src + GQA_HDIM, GQA_HDIM * sizeof(float));
-                }
-                for (int kvh = 0; kvh < GQA_KV_HEADS; ++kvh) {
-                    float *kh = k_buf.data() + kvh * GQA_HDIM;
-                    q4_rms_norm_vec(kh, L.attn_k_norm.data(), kh, GQA_HDIM, rms_eps);
-                }
-                apply_partial_rope_neox(q_cur, GQA_Q_HEADS, GQA_HDIM, pos);
-                apply_partial_rope_neox(k_buf.data(), GQA_KV_HEADS, GQA_HDIM, pos);
-
+                std::vector<int> sel_pos;
                 int8_t   *kc = k_cache[static_cast<std::size_t>(gqi)].data();
                 int8_t   *vc = v_cache[static_cast<std::size_t>(gqi)].data();
                 uint16_t *ks = k_scale[static_cast<std::size_t>(gqi)].data();
                 uint16_t *vs = v_scale[static_cast<std::size_t>(gqi)].data();
-                for (int kvh = 0; kvh < GQA_KV_HEADS; ++kvh) {
-                    const std::size_t head_slot = static_cast<std::size_t>(pos) * GQA_KV_HEADS + static_cast<std::size_t>(kvh);
-                    kv_probe.observe(k_buf.data() + kvh * GQA_HDIM, GQA_HDIM);
-                    q4_quantize_kv_head_i8(k_buf.data() + kvh * GQA_HDIM, kc + head_slot * GQA_HDIM, &ks[head_slot], GQA_HDIM);
-                    q4_quantize_kv_head_i8(v_buf.data() + kvh * GQA_HDIM, vc + head_slot * GQA_HDIM, &vs[head_slot], GQA_HDIM);
-                }
+                const bool fuse_qsa_proj = (mode != Qwen4RunMode::NATIVE_GGUF);
+                const bool fuse_qsa_o = fuse_qsa_proj && (calib_max == nullptr);
 
-                // Update QSA indexer cache if max_seq > QSA_TOP_K (8-slot rolling ring + FP16 pool!)
-                std::vector<int> sel_pos;
-                if (max_seq_len > QSA_TOP_K) {
-                    float    *kr = idx_k_raw[static_cast<std::size_t>(gqi)].data();
-                    uint16_t *kp = idx_k_pool[static_cast<std::size_t>(gqi)].data();
-                    gemv_ggml_avx2(L.idx_k_proj_ram.data(), L.t_idx_k, mixed_x.data(), kr + static_cast<std::size_t>(pos & 7) * QSA_IDX_DIM, QSA_IDX_DIM, D_MODEL, 1);
-                    if ((pos + 1) % QSA_KPOOL == 0) {
-                        const int blk = pos / QSA_KPOOL;
-                        alignas(32) float pool_f[QSA_IDX_DIM]{};
-                        for (int j = 0; j < QSA_KPOOL; ++j) {
-                            const float *s = kr + static_cast<std::size_t>((blk * QSA_KPOOL + j) & 7) * QSA_IDX_DIM;
-                            for (int d = 0; d < QSA_IDX_DIM; ++d) pool_f[d] += s[d] * (1.0f / QSA_KPOOL);
+                #pragma omp parallel num_threads(num_threads)
+                {
+                    if (fuse_qsa_proj) {
+                        #pragma omp single
+                        {
+                            prepare_a2_4l_tile256_act(mixed_x.data(), D_MODEL, true, q4_layer_seed(l, 0), act_2048, sq->inv_s_attn);
                         }
-                        q4_rms_norm_vec(pool_f, L.idx_k_norm.data(), pool_f, QSA_IDX_DIM, rms_eps);
-                        apply_partial_rope_neox(pool_f, 1, QSA_IDX_DIM, blk * QSA_KPOOL);
-                        q4_f32_to_f16_vec(pool_f, kp + static_cast<std::size_t>(blk) * QSA_IDX_DIM, QSA_IDX_DIM);
+                        constexpr int n_rb_q = 8192 / 16;
+                        constexpr int n_rb_k = 512 / 16;
+                        constexpr int n_rb_v = 512 / 16;
+                        #pragma omp for schedule(static)
+                        for (int idx = 0; idx < n_rb_q + n_rb_k + n_rb_v; ++idx) {
+                            if (idx < n_rb_q) {
+                                gemv_a2_8l_tile256_one_rb(L.c_attn_q, idx, n_rb_q, D_MODEL, act_2048, q_full.data());
+                            } else if (idx < n_rb_q + n_rb_k) {
+                                gemv_a2_8l_tile256_one_rb(L.c_attn_k, idx - n_rb_q, n_rb_k, D_MODEL, act_2048, k_buf.data());
+                            } else {
+                                gemv_a2_8l_tile256_one_rb(L.c_attn_v, idx - n_rb_q - n_rb_k, n_rb_v, D_MODEL, act_2048, v_buf.data());
+                            }
+                        }
                     }
-                    if (pos + 1 > QSA_TOP_K) {
-                        alignas(32) float qi[QSA_IDX_H * QSA_IDX_DIM];
-                        gemv_ggml_avx2(L.idx_q_proj_ram.data(), L.t_idx_q, mixed_x.data(), qi, QSA_IDX_H * QSA_IDX_DIM, D_MODEL, 1);
-                        for (int h = 0; h < QSA_IDX_H; ++h) q4_rms_norm_vec(qi + h * QSA_IDX_DIM, L.idx_q_norm.data(), qi + h * QSA_IDX_DIM, QSA_IDX_DIM, rms_eps);
-                        apply_partial_rope_neox(qi, QSA_IDX_H, QSA_IDX_DIM, pos);
-                        qwen4_qsa_select_tokens_f16(qi, kp, pos, QSA_KPOOL, QSA_TOP_K, QSA_IDX_H, QSA_IDX_DIM, sel_pos);
-                    }
-                }
+                    #pragma omp single
+                    {
+                        for (int h = 0; h < GQA_Q_HEADS; ++h) {
+                            const float *src = q_full.data() + static_cast<std::size_t>(h) * 512ULL;
+                            q4_rms_norm_vec(src, L.attn_q_norm.data(), q_cur + h * GQA_HDIM, GQA_HDIM, rms_eps);
+                            std::memcpy(g_cur + h * GQA_HDIM, src + GQA_HDIM, GQA_HDIM * sizeof(float));
+                        }
+                        for (int kvh = 0; kvh < GQA_KV_HEADS; ++kvh) {
+                            float *kh = k_buf.data() + kvh * GQA_HDIM;
+                            q4_rms_norm_vec(kh, L.attn_k_norm.data(), kh, GQA_HDIM, rms_eps);
+                        }
+                        apply_partial_rope_neox(q_cur, GQA_Q_HEADS, GQA_HDIM, pos);
+                        apply_partial_rope_neox(k_buf.data(), GQA_KV_HEADS, GQA_HDIM, pos);
 
-                const bool use_sparse = !sel_pos.empty();
-                const int n_att = use_sparse ? static_cast<int>(sel_pos.size()) : (pos + 1);
-                #pragma omp parallel for schedule(static) num_threads(num_threads)
-                for (int h = 0; h < GQA_Q_HEADS; ++h) {
-                    const int kvh = h / 8;
-                    const float *qh = q_cur + h * GQA_HDIM;
-                    const float *gh = g_cur + h * GQA_HDIM;
-                    float *oh = attn_out.data() + h * GQA_HDIM;
-                    alignas(32) float sc_stack[QSA_TOP_K];
-                    std::vector<float> sc_heap;
-                    float *sc = sc_stack;
-                    if (n_att > QSA_TOP_K) { sc_heap.resize(static_cast<std::size_t>(n_att)); sc = sc_heap.data(); }
-                    float ms_v = -1e30f;
-                    for (int idx = 0; idx < n_att; ++idx) {
-                        const int t = use_sparse ? sel_pos[static_cast<std::size_t>(idx)] : idx;
-                        const std::size_t hs = static_cast<std::size_t>(t) * GQA_KV_HEADS + static_cast<std::size_t>(kvh);
-                        sc[static_cast<std::size_t>(idx)] = q4_dot_f32_i8(qh, kc + hs * GQA_HDIM, ks[hs], GQA_HDIM) * GQA_SCALE;
-                        if (sc[static_cast<std::size_t>(idx)] > ms_v) ms_v = sc[static_cast<std::size_t>(idx)];
+                        for (int kvh = 0; kvh < GQA_KV_HEADS; ++kvh) {
+                            const std::size_t head_slot = static_cast<std::size_t>(pos) * GQA_KV_HEADS + static_cast<std::size_t>(kvh);
+                            kv_probe.observe(k_buf.data() + kvh * GQA_HDIM, GQA_HDIM);
+                            q4_quantize_kv_head_i8(k_buf.data() + kvh * GQA_HDIM, kc + head_slot * GQA_HDIM, &ks[head_slot], GQA_HDIM);
+                            q4_quantize_kv_head_i8(v_buf.data() + kvh * GQA_HDIM, vc + head_slot * GQA_HDIM, &vs[head_slot], GQA_HDIM);
+                        }
+
+                        if (max_seq_len > QSA_TOP_K) {
+                            float    *kr = idx_k_raw[static_cast<std::size_t>(gqi)].data();
+                            uint16_t *kp = idx_k_pool[static_cast<std::size_t>(gqi)].data();
+                            gemv_ggml_avx2(L.idx_k_proj_ram.data(), L.t_idx_k, mixed_x.data(), kr + static_cast<std::size_t>(pos & 7) * QSA_IDX_DIM, QSA_IDX_DIM, D_MODEL, 1);
+                            if ((pos + 1) % QSA_KPOOL == 0) {
+                                const int blk = pos / QSA_KPOOL;
+                                alignas(32) float pool_f[QSA_IDX_DIM]{};
+                                for (int j = 0; j < QSA_KPOOL; ++j) {
+                                    const float *s2 = kr + static_cast<std::size_t>((blk * QSA_KPOOL + j) & 7) * QSA_IDX_DIM;
+                                    for (int d = 0; d < QSA_IDX_DIM; ++d) pool_f[d] += s2[d] * (1.0f / QSA_KPOOL);
+                                }
+                                q4_rms_norm_vec(pool_f, L.idx_k_norm.data(), pool_f, QSA_IDX_DIM, rms_eps);
+                                apply_partial_rope_neox(pool_f, 1, QSA_IDX_DIM, blk * QSA_KPOOL);
+                                q4_f32_to_f16_vec(pool_f, kp + static_cast<std::size_t>(blk) * QSA_IDX_DIM, QSA_IDX_DIM);
+                            }
+                            if (pos + 1 > QSA_TOP_K) {
+                                alignas(32) float qi[QSA_IDX_H * QSA_IDX_DIM];
+                                gemv_ggml_avx2(L.idx_q_proj_ram.data(), L.t_idx_q, mixed_x.data(), qi, QSA_IDX_H * QSA_IDX_DIM, D_MODEL, 1);
+                                for (int h = 0; h < QSA_IDX_H; ++h) q4_rms_norm_vec(qi + h * QSA_IDX_DIM, L.idx_q_norm.data(), qi + h * QSA_IDX_DIM, QSA_IDX_DIM, rms_eps);
+                                apply_partial_rope_neox(qi, QSA_IDX_H, QSA_IDX_DIM, pos);
+                                qwen4_qsa_select_tokens_f16(qi, kp, pos, QSA_KPOOL, QSA_TOP_K, QSA_IDX_H, QSA_IDX_DIM, sel_pos);
+                            }
+                        }
                     }
-                    float se = 0.0f;
-                    for (int idx = 0; idx < n_att; ++idx) { sc[static_cast<std::size_t>(idx)] = std::exp(sc[static_cast<std::size_t>(idx)] - ms_v); se += sc[static_cast<std::size_t>(idx)]; }
-                    const float inv_e = 1.0f / se;
-                    std::memset(oh, 0, GQA_HDIM * sizeof(float));
-                    for (int idx = 0; idx < n_att; ++idx) {
-                        const int t = use_sparse ? sel_pos[static_cast<std::size_t>(idx)] : idx;
-                        const std::size_t hs = static_cast<std::size_t>(t) * GQA_KV_HEADS + static_cast<std::size_t>(kvh);
-                        q4_fmadd_i8_to_f32(sc[static_cast<std::size_t>(idx)] * inv_e, vc + hs * GQA_HDIM, vs[hs], oh, GQA_HDIM);
+
+                    const bool use_sparse = !sel_pos.empty();
+                    const int n_att = use_sparse ? static_cast<int>(sel_pos.size()) : (pos + 1);
+                    #pragma omp for schedule(static)
+                    for (int grp = 0; grp < GQA_Q_HEADS / 4; ++grp) {
+                        const int h0 = grp * 4;
+                        const float *qhs[4], *ghs[4];
+                        float *ohs[4];
+                        for (int gg = 0; gg < 4; ++gg) {
+                            qhs[gg] = q_cur + (h0 + gg) * GQA_HDIM;
+                            ghs[gg] = g_cur + (h0 + gg) * GQA_HDIM;
+                            ohs[gg] = attn_out.data() + (h0 + gg) * GQA_HDIM;
+                        }
+                        qwen4_qsa_f32_i8_gqa4(qhs, ghs, kc, ks, vc, vs, h0 / 8, GQA_KV_HEADS, GQA_HDIM,
+                                              GQA_SCALE, use_sparse ? sel_pos.data() : nullptr, n_att, 0, ohs);
                     }
-                    for (int d = 0; d < GQA_HDIM; d += 8) {
-                        _mm256_storeu_ps(oh + d, _mm256_mul_ps(_mm256_loadu_ps(oh + d), q4_sigmoid_avx2(_mm256_loadu_ps(gh + d))));
+
+                    if (fuse_qsa_o) {
+                        #pragma omp single
+                        {
+                            prepare_a2_4l_tile256_act(attn_out.data(), 4096, true, q4_layer_seed(l, 1), act_4096, sq->inv_s_out);
+                        }
+                        constexpr int n_rb_o = D_MODEL / 16;
+                        #pragma omp for schedule(static)
+                        for (int rb = 0; rb < n_rb_o; ++rb) {
+                            gemv_a2_8l_tile256_one_rb(L.c_attn_o, rb, n_rb_o, 4096, act_4096, blk_out.data());
+                        }
                     }
                 }
 
@@ -1278,11 +1466,13 @@ struct Qwen4MoeRuntime {
                     for (int i = 0; i < 4096; ++i)
                         (*calib_max)[l].inv_s_out[i] = std::max((*calib_max)[l].inv_s_out[i], std::fabs(attn_out[i]));
                 }
-                if (mode == Qwen4RunMode::NATIVE_GGUF) {
-                    gemv_ggml_avx2(L.attn_o, L.t_o, attn_out.data(), blk_out.data(), D_MODEL, 4096, num_threads);
-                } else {
-                    prepare_a2_4l_tile256_act(attn_out.data(), 4096, true, q4_layer_seed(l, 1), act_4096, sq->inv_s_out);
-                    gemv_a2_8l_tile256_raw(L.c_attn_o, D_MODEL, 4096, act_4096, blk_out.data(), num_threads);
+                if (!fuse_qsa_o) {
+                    if (mode == Qwen4RunMode::NATIVE_GGUF) {
+                        gemv_ggml_avx2(L.attn_o, L.t_o, attn_out.data(), blk_out.data(), D_MODEL, 4096, num_threads);
+                    } else {
+                        prepare_a2_4l_tile256_act(attn_out.data(), 4096, true, q4_layer_seed(l, 1), act_4096, sq->inv_s_out);
+                        gemv_a2_8l_tile256_raw(L.c_attn_o, D_MODEL, 4096, act_4096, blk_out.data(), num_threads);
+                    }
                 }
             }
             st.dense_ms += (now_ms() - td0);
@@ -1322,7 +1512,7 @@ struct Qwen4MoeRuntime {
             // ---- MoE FFN (256 experts: 8 routed + 1 shared) ----
             const double tm0 = now_ms();
             float rlog[N_EXPERTS];
-            gemv_ggml_avx2(L.router_q8.data(), 8, mixed_x.data(), rlog, N_EXPERTS, D_MODEL, num_threads);
+            gemv_q8_0_vnni(L.router_q8.data(), mixed_x.data(), rlog, N_EXPERTS, D_MODEL, num_threads);
             float rmax = rlog[0];
             for (int e = 1; e < N_EXPERTS; ++e) if (rlog[e] > rmax) rmax = rlog[e];
             float rsum = 0.0f;
@@ -1383,32 +1573,56 @@ struct Qwen4MoeRuntime {
                 const bool is_a28_layer = cache.layer_is_a2_8l(l);
                 const std::size_t layer_eb = static_cast<std::size_t>(cache.layer_expert_bytes(l));
                 int hot_idx[TOP_K], cold_idx[TOP_K], n_hot = 0, n_cold = 0;
+                int cold_slot[TOP_K];
+                for (int k = 0; k < TOP_K; ++k) cold_slot[k] = -1;
                 std::vector<IoReadReq> reqs;
+                bool avoid_slot[256]{};
                 for (int k = 0; k < k_act; ++k) {
                     const int eid = top_e[k];
                     L.exp_profile_hits[static_cast<std::size_t>(eid)]++;
                     const int slot = L.exp_to_slot[static_cast<std::size_t>(eid)];
                     if (slot >= 0) {
                         hot_idx[n_hot++] = k;
+                        avoid_slot[static_cast<std::size_t>(slot)] = true;
                         st.hot_expert_hits++;
                         L.slot_last_used[static_cast<std::size_t>(slot)] = ++L.lru_clock;
                         if (L.slot_hits[static_cast<std::size_t>(slot)] < 65000) L.slot_hits[static_cast<std::size_t>(slot)]++;
                     } else {
-                        const int rnk = L.exp_to_rank[static_cast<std::size_t>(eid)];
-                        reqs.push_back({cache.expert_file_offset(l, rnk), cold_rx_bufs[static_cast<std::size_t>(n_cold)].data(), layer_eb});
                         cold_idx[n_cold++] = k;
                         st.cold_expert_reads++;
                     }
                 }
-                if (n_cold > 0) cold_io->submit_batch(reqs);
+                if (n_cold > 0) {
+                    reqs.reserve(static_cast<std::size_t>(n_cold));
+                    const uint8_t *hot_base = pinned_hot_ram ? hot_exp_ram[static_cast<std::size_t>(l)].data() : nullptr;
+                    for (int ci = 0; ci < n_cold; ++ci) {
+                        const int eid = top_e[cold_idx[ci]];
+                        const int rnk = L.exp_to_rank[static_cast<std::size_t>(eid)];
+                        const int slot = hot_base ? pick_hot_victim(L, avoid_slot) : -1;
+                        uint8_t *dst;
+                        if (slot >= 0) {
+                            cold_slot[ci] = slot;
+                            avoid_slot[static_cast<std::size_t>(slot)] = true;
+                            assign_hot_slot(L, slot, eid);
+                            dst = const_cast<uint8_t *>(hot_base) + static_cast<std::size_t>(slot) * layer_eb;
+                        } else {
+                            dst = cold_rx_bufs[static_cast<std::size_t>(ci)].data();
+                        }
+                        reqs.push_back({cache.expert_file_offset(l, rnk), dst, layer_eb});
+                    }
+                    cold_io->submit_batch(reqs);
+                }
 
                 prepare_a2_4l_tile256_act(mixed_x.data(), D_MODEL, true, q4_layer_seed(l, 2), act_2048, sq->inv_s_moe);
 
                 // Fused 1-Barrier 9-Expert Pool (1 Shared + up to 8 Hot experts in parallel across 3 cores!)
+                // Canonical per-rank accumulation slots: bit-exact with batch and independent of hot/cold split/threads.
                 const int n_jobs = 1 + n_hot;
-                alignas(64) float thr_acc[4][D_MODEL];
-                const int nt = std::min(std::max(num_threads, 1), 4);
-                for (int t = 0; t < nt; ++t) std::memset(thr_acc[t], 0, D_MODEL * sizeof(float));
+                const int nt = std::clamp(num_threads, 1, MAX_THREADS);
+                float *mterms = moe_terms.data();
+                if (k_act < TOP_K) {
+                    std::memset(mterms, 0, static_cast<std::size_t>(TOP_K + 1) * D_MODEL * sizeof(float));
+                }
 
                 #pragma omp parallel num_threads(nt) if (nt > 1 && n_jobs >= 2)
                 {
@@ -1423,7 +1637,7 @@ struct Qwen4MoeRuntime {
                             for (int i = 0; i < MOE_INTER; ++i) em[i] = q4_silu(eg[i]) * eu[i];
                             prepare_a2_4l_tile256_act(em, MOE_INTER, true, q4_layer_seed(l, 3), loc_512, sq->inv_s_shexp_dn);
                             gemv_a2_8l_tile256_raw(L.c_sh_d, D_MODEL, MOE_INTER, loc_512, eo, 1);
-                            for (int i = 0; i < D_MODEL; ++i) thr_acc[tid][i] += sh_gate * eo[i];
+                            for (int i = 0; i < D_MODEL; ++i) mterms[i] = sh_gate * eo[i];
                         } else {
                             const int k = hot_idx[ji - 1];
                             const int slot = L.exp_to_slot[static_cast<std::size_t>(top_e[k])];
@@ -1443,13 +1657,11 @@ struct Qwen4MoeRuntime {
                                 : (Q35_EXPERT_H25_GATE_BYTES   + Q35_EXPERT_H25_UP_BYTES);
                             gemv_a2_8l_tile256_raw(ep + dn_off, D_MODEL, MOE_INTER, loc_512, eo, 1);
                             const float w = top_w[k];
-                            for (int i = 0; i < D_MODEL; ++i) thr_acc[tid][i] += w * eo[i];
+                            float *term = mterms + static_cast<std::size_t>(k + 1) * D_MODEL;
+                            for (int i = 0; i < D_MODEL; ++i) term[i] = w * eo[i];
                         }
                     }
                 }
-                for (int t = 0; t < nt; ++t)
-                    for (int i = 0; i < D_MODEL; ++i) moe_acc[i] += thr_acc[t][i];
-
                 double io_this = 0.0;
                 if (n_cold > 0) {
                     const double tw0 = now_ms();
@@ -1460,7 +1672,10 @@ struct Qwen4MoeRuntime {
                         : (Q35_EXPERT_H25_GATE_BYTES   + Q35_EXPERT_H25_UP_BYTES);
                     for (int ci = 0; ci < n_cold; ++ci) {
                         const int k = cold_idx[ci];
-                        const uint8_t *ep = cold_rx_bufs[static_cast<std::size_t>(ci)].data();
+                        const int slot = cold_slot[ci];
+                        const uint8_t *ep = (slot >= 0)
+                            ? (hot_exp_ram[static_cast<std::size_t>(l)].data() + static_cast<std::size_t>(slot) * layer_eb)
+                            : cold_rx_bufs[static_cast<std::size_t>(ci)].data();
                         if (is_a28_layer) {
                             gemv_a2_8l_tile256_raw(ep, MOE_INTER, D_MODEL, act_2048, sh_g_out.data(), num_threads);
                             gemv_a2_8l_tile256_raw(ep + Q35_EXPERT_A2_8L_GATE_BYTES, MOE_INTER, D_MODEL, act_2048, sh_u_out.data(), num_threads);
@@ -1473,9 +1688,14 @@ struct Qwen4MoeRuntime {
                         prepare_a2_4l_tile256_act(sh_mid.data(), MOE_INTER, true, q4_layer_seed(l, 4), act_512, sq->inv_s_exp_dn);
                         gemv_a2_8l_tile256_raw(ep + dn_off, D_MODEL, MOE_INTER, act_512, sh_out.data(), num_threads);
                         const float w = top_w[k];
-                        for (int i = 0; i < D_MODEL; ++i) moe_acc[i] += w * sh_out[i];
-                        promote_expert_2q_lru(L, l, top_e[k], ep);
+                        float *term = mterms + static_cast<std::size_t>(k + 1) * D_MODEL;
+                        for (int i = 0; i < D_MODEL; ++i) term[i] = w * sh_out[i];
+                        if (slot < 0) promote_expert_2q_lru(L, l, top_e[k], ep);
                     }
+                }
+                for (int slot = 0; slot <= TOP_K; ++slot) {
+                    const float *term = mterms + static_cast<std::size_t>(slot) * D_MODEL;
+                    for (int i = 0; i < D_MODEL; ++i) moe_acc[i] += term[i];
                 }
                 st.io_wait_ms += io_this;
                 st.moe_cpu_ms += (now_ms() - tm0) - io_this;
@@ -1519,7 +1739,9 @@ struct Qwen4MoeRuntime {
             qwen4_hc_mix(res_hc.data(), hc_head_norm.data(), nullptr, 0,
                          hc_head_down_ram.data(), t_hc_hd, hc_head_up_ram.data(), t_hc_hu,
                          nullptr, 0, D_MODEL, HC_MULT, HC_LR, rms_eps, mixed_x.data(), nullptr, num_threads);
-            if (use_1bit_lm_head && lm_1bit_sieve.loaded) {
+            if (lm_single_argmax_only && output_type == 14 && use_1bit_lm_head && lm_1bit_sieve.loaded) {
+                lm_single_argmax = lm_1bit_sieve.forward_q6k_1bit_sieve_argmax(output_ram.data(), mixed_x.data(), num_threads, sieve_k_cand);
+            } else if (use_1bit_lm_head && lm_1bit_sieve.loaded) {
                 if (output_type == 8) {
                     lm_1bit_sieve.forward_q8_0_1bit_sieve(output_ram.data(), mixed_x.data(), logits.data(), num_threads, sieve_k_cand);
                 } else {
@@ -1564,11 +1786,31 @@ struct Qwen4MoeRuntime {
 
     void run_lm_head_batch(const float * const *embs, int B, float * const *out_logits, int k_cand_override = 0) {
         const int kc = (k_cand_override > 0) ? k_cand_override : sieve_k_cand;
-        if (B > 1 && use_1bit_lm_head && lm_1bit_sieve.loaded && output_type == 8) {
-            lm_1bit_sieve.forward_q8_0_1bit_sieve_batch(output_ram.data(), embs, B, out_logits, num_threads, kc);
-            return;
+        if (B > 1 && use_1bit_lm_head && lm_1bit_sieve.loaded) {
+            if (output_type == 8) {
+                lm_1bit_sieve.forward_q8_0_1bit_sieve_batch(output_ram.data(), embs, B, out_logits, num_threads, kc);
+                return;
+            }
+            if (output_type == 14) {
+                lm_1bit_sieve.forward_q6k_1bit_sieve_batch(output_ram.data(), embs, B, out_logits, num_threads, kc);
+                return;
+            }
         }
         for (int b = 0; b < B; ++b) run_lm_head(embs[b], out_logits[b], kc);
+    }
+
+    bool draft_compact_available() const noexcept {
+        return use_1bit_lm_head && output_type == 14 && lm_1bit_sieve.loaded;
+    }
+
+    int32_t run_lm_head_draft_topk(const float *emb, int k_cand_override = 256) {
+        const int kc = (k_cand_override > 0) ? k_cand_override : 256;
+        auto &sieve = (use_fr_spec_draft && lm_1bit_sieve_draft.loaded) ? lm_1bit_sieve_draft : lm_1bit_sieve;
+        float conf = 1.0f;
+        const int32_t best = sieve.forward_q6k_1bit_sieve_topk(output_ram.data(), emb, &conf, num_threads, kc);
+        draft_topk_best_id = best;
+        draft_topk_best_conf = conf;
+        return best;
     }
 
     void run_lm_head_draft(const float *emb, float *out_logits, int k_cand_override = 256) {
@@ -1660,10 +1902,12 @@ struct Qwen4MoeRuntime {
         alignas(32) float b_qf[MAX_VB][8192],  b_kb[MAX_VB][512], b_vb[MAX_VB][512], b_ao[MAX_VB][4096];
         alignas(32) float b_moe_acc[MAX_VB][D_MODEL];
         float *pqkv[MAX_VB], *pz[MAX_VB], *pqf[MAX_VB], *pkb[MAX_VB], *pvb[MAX_VB];
+        const float *pdno[MAX_VB], *pao[MAX_VB];
         for (int b = 0; b < MAX_VB; ++b) {
             pres[b] = b_res_hc[b]; pmix[b] = b_mixed_x[b]; cmix[b] = b_mixed_x[b];
             pblk[b] = b_blk_out[b]; painj[b] = b_attn_inj[b]; pfinj[b] = b_ffn_inj[b];
             pqkv[b] = b_qkv[b]; pz[b] = b_z[b]; pqf[b] = b_qf[b]; pkb[b] = b_kb[b]; pvb[b] = b_vb[b];
+            pdno[b] = b_dn_out[b]; pao[b] = b_ao[b];
         }
 
         constexpr float DN_Q_SCALE = 1.0f / 11.3137085f;
@@ -1765,13 +2009,6 @@ struct Qwen4MoeRuntime {
             const double td0 = now_ms();
             double tp_s = profile_dense ? td0 : 0.0;
             const bool igpu_dec = (B >= 2 && B <= 4 && use_igpu_decode && igpu_prefill.ready);
-            if (!igpu_dec) {
-                #pragma omp parallel for schedule(static) num_threads(std::min(num_threads, B)) if (B > 1 && num_threads > 1)
-                for (int b = 0; b < B; ++b) {
-                    prepare_a2_4l_tile256_act(b_mixed_x[b], D_MODEL, true, q4_layer_seed(l, 0), bact_2048[b], sq->inv_s_attn);
-                }
-            }
-            if (profile_dense) { const double t1 = now_ms(); st.dense_prep_ms += (t1 - tp_s); tp_s = t1; }
             if (!L.is_full_attn) {
                 // ---- Batched Gated DeltaNet (30 layers) ----
                 if (igpu_dec) {
@@ -1788,8 +2025,12 @@ struct Qwen4MoeRuntime {
                         std::memcpy(b_z[b],   gpu_z   + static_cast<std::size_t>(b) * 4096ULL, 4096 * sizeof(float));
                     }
                 } else {
-                    gemm_a2_8l_tile256_batch_raw(L.c_attn_qkv,  8192, D_MODEL, bact_2048, B, pqkv, num_threads);
-                    gemm_a2_8l_tile256_batch_raw(L.c_attn_gate, 4096, D_MODEL, bact_2048, B, pz,   num_threads);
+                    A2Gemm8lMatDesc dmats[2] = {
+                        {L.c_attn_qkv,  8192, D_MODEL, pqkv},
+                        {L.c_attn_gate, 4096, D_MODEL, pz}
+                    };
+                    prepare_and_gemm_a2_8l_multi(cmix, B, D_MODEL, q4_layer_seed(l, 0), sq->inv_s_attn,
+                                                 bact_2048, dmats, 2, num_threads);
                 }
                 if (profile_dense) { const double t1 = now_ms(); st.dense_gemm_ms += (t1 - tp_s); tp_s = t1; }
 
@@ -1802,10 +2043,40 @@ struct Qwen4MoeRuntime {
                 // Wave 6B/9: Parallel AVX2 conv1d + q4_silu_avx2 + Q/K L2 norm + L1D-Fused DeltaNet Recurrence!
                 alignas(32) float beta_b[MAX_VB][DN_V_HEADS];
                 alignas(32) float decay_b[MAX_VB][DN_V_HEADS];
-                #pragma omp parallel for schedule(static) num_threads(std::min(num_threads, B)) if (B > 1 && num_threads > 1)
+                alignas(32) float ba_buf[MAX_VB][64];
+                if (L.t_ssm_ba == 30) {
+                    const float *pxb[MAX_VB];
+                    float *pyb[MAX_VB];
+                    for (int b = 0; b < B; ++b) { pxb[b] = b_mixed_x[b]; pyb[b] = ba_buf[b]; }
+                    for (int b0 = 0; b0 < B; b0 += 4) {
+                        gemm_bf16_avx2_batch(L.ssm_ba_ram.data(), 64, D_MODEL, pxb + b0, std::min(4, B - b0), pyb + b0, num_threads);
+                    }
+                } else if (L.t_ssm_ba == 8) {
+                    const float *pxb[MAX_VB];
+                    float *pyb[MAX_VB];
+                    for (int b = 0; b < B; ++b) { pxb[b] = b_mixed_x[b]; pyb[b] = ba_buf[b]; }
+                    for (int b0 = 0; b0 < B; b0 += 4) {
+                        gemm_q8_0_vnni_batch(L.ssm_ba_ram.data(), pxb + b0, std::min(4, B - b0), pyb + b0, 64, D_MODEL, num_threads);
+                    }
+                } else {
+                    #pragma omp parallel for schedule(static) num_threads(std::min(num_threads, B)) if (B > 1 && num_threads > 1)
+                    for (int b = 0; b < B; ++b) {
+                        gemv_ggml_avx2(L.ssm_ba_ram.data(), L.t_ssm_ba, b_mixed_x[b], ba_buf[b], 64, D_MODEL, 1);
+                    }
+                }
+                float *cs_snaps[MAX_SNAPS];
+                for (int s = 0; s < MAX_SNAPS; ++s) {
+                    cs_snaps[s] = (s < save_snaps) ? (dn_conv_state_snap[s].data() + static_cast<std::size_t>(dli) * 3ULL * 8192ULL) : nullptr;
+                }
+                const bool gpu_ssm = (igpu_dec && B == 4);
+                double t_conv_norm_done = 0.0, t_rec_done = 0.0;
+                #pragma omp parallel num_threads(num_threads)
+                {
+                // beta/decay is independent of the conv pass: overlap them, then join at the
+                // conv loop's implicit barrier before the Q/K normalization pass.
+                #pragma omp for schedule(static) nowait
                 for (int b = 0; b < B; ++b) {
-                    alignas(32) float ba_raw[64];
-                    gemv_ggml_avx2(L.ssm_ba_ram.data(), L.t_ssm_ba, b_mixed_x[b], ba_raw, 64, D_MODEL, 1);
+                    const float *ba_raw = ba_buf[b];
                     for (int vh = 0; vh < DN_V_HEADS; ++vh) {
                         beta_b[b][vh] = q4_sigmoid(ba_raw[vh]);
                         const float alpha = ba_raw[DN_V_HEADS + vh];
@@ -1813,28 +2084,33 @@ struct Qwen4MoeRuntime {
                         decay_b[b][vh] = std::exp(L.ssm_a[vh] * sp);
                     }
                 }
-
-                float *cs_snaps[MAX_SNAPS];
-                for (int s = 0; s < MAX_SNAPS; ++s) {
-                    cs_snaps[s] = (s < save_snaps) ? (dn_conv_state_snap[s].data() + static_cast<std::size_t>(dli) * 3ULL * 8192ULL) : nullptr;
-                }
-                #pragma omp parallel for schedule(static) num_threads(num_threads)
+                #pragma omp for schedule(static)
                 for (int c0 = 0; c0 < 8192; c0 += 256) {
                     alignas(32) float s0[256], s1[256], s2[256], acc8[8];
                     std::memcpy(s0, cs0 + c0, 256 * sizeof(float));
                     std::memcpy(s1, cs1 + c0, 256 * sizeof(float));
                     std::memcpy(s2, cs2 + c0, 256 * sizeof(float));
+                    const float *tw0 = L.ssm_conv1d_t.data();
+                    const float *tw1 = tw0 + 8192;
+                    const float *tw2 = tw1 + 8192;
+                    const float *tw3 = tw2 + 8192;
+                    (void)acc8;
                     for (int b = 0; b < B; ++b) {
                         float *qb = b_qkv[b] + c0;
                         for (int i = 0; i < 256; i += 8) {
-                            for (int j = 0; j < 8; ++j) {
-                                const int idx = i + j;
-                                const float cur = qb[idx];
-                                const float *cw = L.ssm_conv1d.data() + static_cast<std::size_t>(c0 + idx) * 4ULL;
-                                acc8[j] = cw[0] * s0[idx] + cw[1] * s1[idx] + cw[2] * s2[idx] + cw[3] * cur;
-                                s0[idx] = s1[idx]; s1[idx] = s2[idx]; s2[idx] = cur;
-                            }
-                            _mm256_storeu_ps(qb + i, q4_silu_avx2(_mm256_load_ps(acc8)));
+                            const int off = c0 + i;
+                            const __m256 cur = _mm256_loadu_ps(qb + i);
+                            const __m256 v0 = _mm256_load_ps(s0 + i);
+                            const __m256 v1 = _mm256_load_ps(s1 + i);
+                            const __m256 v2 = _mm256_load_ps(s2 + i);
+                            __m256 acc = _mm256_mul_ps(_mm256_loadu_ps(tw1 + off), v1);
+                            acc = _mm256_fmadd_ps(_mm256_loadu_ps(tw0 + off), v0, acc);
+                            acc = _mm256_fmadd_ps(_mm256_loadu_ps(tw2 + off), v2, acc);
+                            acc = _mm256_fmadd_ps(_mm256_loadu_ps(tw3 + off), cur, acc);
+                            _mm256_store_ps(s0 + i, v1);
+                            _mm256_store_ps(s1 + i, v2);
+                            _mm256_store_ps(s2 + i, cur);
+                            _mm256_storeu_ps(qb + i, q4_silu_avx2(acc));
                         }
                         float *sn = (b < MAX_SNAPS) ? cs_snaps[b] : nullptr;
                         if (sn) {
@@ -1847,8 +2123,7 @@ struct Qwen4MoeRuntime {
                     std::memcpy(cs1 + c0, s1, 256 * sizeof(float));
                     std::memcpy(cs2 + c0, s2, 256 * sizeof(float));
                 }
-
-                #pragma omp parallel for schedule(static) num_threads(std::min(num_threads, B)) if (B > 1 && num_threads > 1)
+                #pragma omp for schedule(static)
                 for (int b = 0; b < B; ++b) {
                     float *Q_base = b_qkv[b], *K_base = b_qkv[b] + 2048;
                     for (int h = 0; h < DN_QK_HEADS; ++h) {
@@ -1860,9 +2135,10 @@ struct Qwen4MoeRuntime {
                         for (int d = 0; d < DN_HDIM; ++d) { qh[d] *= iq; kh[d] *= ik; }
                     }
                 }
-                if (profile_dense) { const double t1 = now_ms(); st.dense_dn_conv_ms += (t1 - tp_s); tp_s = t1; }
+                #pragma omp master
+                { if (profile_dense) t_conv_norm_done = now_ms(); }
 
-                #pragma omp parallel for schedule(static) num_threads(num_threads)
+                #pragma omp for schedule(static)
                 for (int vh = 0; vh < DN_V_HEADS; ++vh) {
                     const int qkh = vh % DN_QK_HEADS;
                     uint16_t *S = S_layer + static_cast<std::size_t>(vh) * 16384ULL;
@@ -1879,43 +2155,79 @@ struct Qwen4MoeRuntime {
                         oh_b[b] = b_dn_out[b] + vh * DN_HDIM;
                     }
                     alignas(32) float sr_f[DN_HDIM];
-                    for (int r = 0; r < DN_HDIM; ++r) {
-                        uint16_t *Sr = S + static_cast<std::size_t>(r) * DN_HDIM;
+                    alignas(32) float sr_f1[DN_HDIM];
+                    static_assert((DN_HDIM % 2) == 0, "pair rows");
+                    for (int r = 0; r < DN_HDIM; r += 2) {
+                        uint16_t *Sr  = S + static_cast<std::size_t>(r)     * DN_HDIM;
+                        uint16_t *Sr1 = S + static_cast<std::size_t>(r + 1) * DN_HDIM;
                         for (int c = 0; c < DN_HDIM; c += 8) {
-                            _mm256_store_ps(sr_f + c, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(Sr + c))));
+                            _mm256_store_ps(sr_f  + c, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(Sr  + c))));
+                            _mm256_store_ps(sr_f1 + c, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(Sr1 + c))));
                         }
                         for (int b = 0; b < B; ++b) {
                             const __m256 vdec = _mm256_set1_ps(decay_b[b][vh]);
                             const float *kh = kh_b[b];
                             const float *qh = qh_b[b];
-                            __m256 mkv = _mm256_setzero_ps();
+                            __m256 mkv  = _mm256_setzero_ps();
+                            __m256 mkv1 = _mm256_setzero_ps();
                             for (int c = 0; c < DN_HDIM; c += 8) {
-                                const __m256 sv = _mm256_mul_ps(_mm256_load_ps(sr_f + c), vdec);
-                                _mm256_store_ps(sr_f + c, sv);
-                                mkv = _mm256_fmadd_ps(sv, _mm256_loadu_ps(kh + c), mkv);
+                                const __m256 kv = _mm256_loadu_ps(kh + c);
+                                const __m256 sv  = _mm256_mul_ps(_mm256_load_ps(sr_f  + c), vdec);
+                                const __m256 sv1 = _mm256_mul_ps(_mm256_load_ps(sr_f1 + c), vdec);
+                                _mm256_store_ps(sr_f  + c, sv);
+                                _mm256_store_ps(sr_f1 + c, sv1);
+                                mkv  = _mm256_fmadd_ps(sv,  kv, mkv);
+                                mkv1 = _mm256_fmadd_ps(sv1, kv, mkv1);
                             }
-                            const float delta = beta_b[b][vh] * (vh_b[b][r] - hsum256_ps_qk(mkv));
-                            const __m256 vdel = _mm256_set1_ps(delta);
-                            __m256 mo = _mm256_setzero_ps();
-                            uint16_t *Sr_snap = (b < MAX_SNAPS && S_snaps[b]) ? (S_snaps[b] + static_cast<std::size_t>(r) * DN_HDIM) : nullptr;
+                            const float delta  = beta_b[b][vh] * (vh_b[b][r]     - hsum256_ps_qk(mkv));
+                            const float delta1 = beta_b[b][vh] * (vh_b[b][r + 1] - hsum256_ps_qk(mkv1));
+                            const __m256 vdel  = _mm256_set1_ps(delta);
+                            const __m256 vdel1 = _mm256_set1_ps(delta1);
+                            __m256 mo  = _mm256_setzero_ps();
+                            __m256 mo1 = _mm256_setzero_ps();
+                            uint16_t *Sr_snap  = (b < MAX_SNAPS && S_snaps[b]) ? (S_snaps[b] + static_cast<std::size_t>(r)     * DN_HDIM) : nullptr;
+                            uint16_t *Sr_snap1 = (b < MAX_SNAPS && S_snaps[b]) ? (S_snaps[b] + static_cast<std::size_t>(r + 1) * DN_HDIM) : nullptr;
                             if (Sr_snap) {
                                 for (int c = 0; c < DN_HDIM; c += 8) {
-                                    const __m256 sv = _mm256_fmadd_ps(vdel, _mm256_loadu_ps(kh + c), _mm256_load_ps(sr_f + c));
-                                    _mm256_store_ps(sr_f + c, sv);
-                                    _mm_storeu_si128(reinterpret_cast<__m128i *>(Sr_snap + c), _mm256_cvtps_ph(sv, _MM_FROUND_TO_NEAREST_INT));
-                                    mo = _mm256_fmadd_ps(sv, _mm256_loadu_ps(qh + c), mo);
+                                    const __m256 kv = _mm256_loadu_ps(kh + c);
+                                    const __m256 qv = _mm256_loadu_ps(qh + c);
+                                    const __m256 sv  = _mm256_fmadd_ps(vdel,  kv, _mm256_load_ps(sr_f  + c));
+                                    const __m256 sv1 = _mm256_fmadd_ps(vdel1, kv, _mm256_load_ps(sr_f1 + c));
+                                    _mm256_store_ps(sr_f  + c, sv);
+                                    _mm256_store_ps(sr_f1 + c, sv1);
+                                    _mm_stream_si128(reinterpret_cast<__m128i *>(Sr_snap  + c), _mm256_cvtps_ph(sv,  _MM_FROUND_TO_NEAREST_INT));
+                                    _mm_stream_si128(reinterpret_cast<__m128i *>(Sr_snap1 + c), _mm256_cvtps_ph(sv1, _MM_FROUND_TO_NEAREST_INT));
+                                    mo  = _mm256_fmadd_ps(sv,  qv, mo);
+                                    mo1 = _mm256_fmadd_ps(sv1, qv, mo1);
                                 }
                             } else {
                                 for (int c = 0; c < DN_HDIM; c += 8) {
-                                    const __m256 sv = _mm256_fmadd_ps(vdel, _mm256_loadu_ps(kh + c), _mm256_load_ps(sr_f + c));
-                                    _mm256_store_ps(sr_f + c, sv);
-                                    mo = _mm256_fmadd_ps(sv, _mm256_loadu_ps(qh + c), mo);
+                                    const __m256 kv = _mm256_loadu_ps(kh + c);
+                                    const __m256 qv = _mm256_loadu_ps(qh + c);
+                                    const __m256 sv  = _mm256_fmadd_ps(vdel,  kv, _mm256_load_ps(sr_f  + c));
+                                    const __m256 sv1 = _mm256_fmadd_ps(vdel1, kv, _mm256_load_ps(sr_f1 + c));
+                                    _mm256_store_ps(sr_f  + c, sv);
+                                    _mm256_store_ps(sr_f1 + c, sv1);
+                                    mo  = _mm256_fmadd_ps(sv,  qv, mo);
+                                    mo1 = _mm256_fmadd_ps(sv1, qv, mo1);
                                 }
                             }
-                            oh_b[b][r] = hsum256_ps_qk(mo);
+                            oh_b[b][r]     = hsum256_ps_qk(mo);
+                            oh_b[b][r + 1] = hsum256_ps_qk(mo1);
+                            // Sequential decode stores/reloads the recurrent state as FP16 after each token.
+                            // Round between batch tokens so B>1 matches B=1 exactly (and MTP verification is lossless).
+                            if (b + 1 < B) {
+                                for (int c = 0; c < DN_HDIM; c += 8) {
+                                    const __m256 rnd  = _mm256_cvtph_ps(_mm256_cvtps_ph(_mm256_load_ps(sr_f  + c), _MM_FROUND_TO_NEAREST_INT));
+                                    const __m256 rnd1 = _mm256_cvtph_ps(_mm256_cvtps_ph(_mm256_load_ps(sr_f1 + c), _MM_FROUND_TO_NEAREST_INT));
+                                    _mm256_store_ps(sr_f  + c, rnd);
+                                    _mm256_store_ps(sr_f1 + c, rnd1);
+                                }
+                            }
                         }
                         for (int c = 0; c < DN_HDIM; c += 8) {
-                            _mm_storeu_si128(reinterpret_cast<__m128i *>(Sr + c), _mm256_cvtps_ph(_mm256_load_ps(sr_f + c), _MM_FROUND_TO_NEAREST_INT));
+                            _mm_storeu_si128(reinterpret_cast<__m128i *>(Sr  + c), _mm256_cvtps_ph(_mm256_load_ps(sr_f  + c), _MM_FROUND_TO_NEAREST_INT));
+                            _mm_storeu_si128(reinterpret_cast<__m128i *>(Sr1 + c), _mm256_cvtps_ph(_mm256_load_ps(sr_f1 + c), _MM_FROUND_TO_NEAREST_INT));
                         }
                     }
                     for (int b = 0; b < B; ++b) {
@@ -1926,22 +2238,34 @@ struct Qwen4MoeRuntime {
                         }
                     }
                 }
-                if (profile_dense) { const double t1 = now_ms(); st.dense_dn_rec_ms += (t1 - tp_s); tp_s = t1; }
-                if (igpu_dec && B == 4) {
+                #pragma omp master
+                { if (profile_dense) t_rec_done = now_ms(); }
+                _mm_sfence();
+                if (!gpu_ssm) {
+                    // Reuse the same persistent team for the ssm_out prepare + batched GEMM.
+                    #pragma omp for schedule(static)
+                    for (int b = 0; b < B; ++b) {
+                        prepare_a2_4l_tile256_act(pdno[b], 4096, true, q4_layer_seed(l, 1), bact_4096[b], sq->inv_s_out);
+                    }
+                    const A24LTile256Activation *aptrs[8];
+                    for (int b = 0; b < B; ++b) aptrs[b] = &bact_4096[b];
+                    gemm_a2_8l_tile256_batch_omp_for_ptrs(L.c_ssm_out, D_MODEL, 4096, aptrs, B, pblk);
+                }
+                }
+                if (profile_dense) {
+                    const double t1 = now_ms();
+                    st.dense_dn_conv_ms += (t_conv_norm_done - tp_s);
+                    st.dense_dn_rec_ms  += (t_rec_done - t_conv_norm_done);
+                    if (!gpu_ssm) st.dense_gemm_ms += (t1 - t_rec_done);
+                    tp_s = t1;
+                }
+                if (gpu_ssm) {
                     const float *pdn[4] = {b_dn_out[0], b_dn_out[1], b_dn_out[2], b_dn_out[3]};
                     IgpuA2PrefillEngine::MatDispatch mo = {L.c_ssm_out, D_MODEL, 0, D_MODEL};
                     igpu_prefill.run_dense_8l_decode_multi(pdn, B, 4096, true, q4_layer_seed(l, 1),
                                                            sq->inv_s_out, num_threads, &mo, 1);
                     const float *gpu_o = igpu_prefill.y_f32_ptr();
                     for (int b = 0; b < B; ++b) std::memcpy(b_blk_out[b], gpu_o + static_cast<std::size_t>(b) * D_MODEL, D_MODEL * sizeof(float));
-                    if (profile_dense) { st.dense_gemm_ms += (now_ms() - tp_s); }
-                } else {
-                    #pragma omp parallel for schedule(static) num_threads(std::min(num_threads, B)) if (B > 1 && num_threads > 1)
-                    for (int b = 0; b < B; ++b) {
-                        prepare_a2_4l_tile256_act(b_dn_out[b], 4096, true, q4_layer_seed(l, 1), bact_4096[b], sq->inv_s_out);
-                    }
-                    if (profile_dense) { const double t1 = now_ms(); st.dense_prep_ms += (t1 - tp_s); tp_s = t1; }
-                    gemm_a2_8l_tile256_batch_raw(L.c_ssm_out, D_MODEL, 4096, bact_4096, B, pblk, num_threads);
                     if (profile_dense) { st.dense_gemm_ms += (now_ms() - tp_s); }
                 }
             } else {
@@ -1964,9 +2288,13 @@ struct Qwen4MoeRuntime {
                         std::memcpy(b_vb[b], gpu_v + static_cast<std::size_t>(b) * 512ULL,  512  * sizeof(float));
                     }
                 } else {
-                    gemm_a2_8l_tile256_batch_raw(L.c_attn_q, 8192, D_MODEL, bact_2048, B, pqf, num_threads);
-                    gemm_a2_8l_tile256_batch_raw(L.c_attn_k, 512,  D_MODEL, bact_2048, B, pkb, num_threads);
-                    gemm_a2_8l_tile256_batch_raw(L.c_attn_v, 512,  D_MODEL, bact_2048, B, pvb, num_threads);
+                    A2Gemm8lMatDesc qmats[3] = {
+                        {L.c_attn_q, 8192, D_MODEL, pqf},
+                        {L.c_attn_k, 512,  D_MODEL, pkb},
+                        {L.c_attn_v, 512,  D_MODEL, pvb}
+                    };
+                    prepare_and_gemm_a2_8l_multi(cmix, B, D_MODEL, q4_layer_seed(l, 0), sq->inv_s_attn,
+                                                 bact_2048, qmats, 3, num_threads);
                 }
                 if (profile_dense) { const double t1 = now_ms(); st.dense_gemm_ms += (t1 - tp_s); tp_s = t1; }
 
@@ -2023,34 +2351,17 @@ struct Qwen4MoeRuntime {
                     const bool use_sparse = !sel_pos.empty();
                     const int n_att = use_sparse ? static_cast<int>(sel_pos.size()) : (pos + 1);
                     #pragma omp parallel for schedule(static) num_threads(num_threads)
-                    for (int h = 0; h < GQA_Q_HEADS; ++h) {
-                        const int kvh = h / 8;
-                        const float *qh = q_cur + h * GQA_HDIM;
-                        const float *gh = g_cur + h * GQA_HDIM;
-                        float *oh = b_ao[b] + h * GQA_HDIM;
-                        alignas(32) float sc_stack[QSA_TOP_K];
-                        std::vector<float> sc_heap;
-                        float *sc = sc_stack;
-                        if (n_att > QSA_TOP_K) { sc_heap.resize(static_cast<std::size_t>(n_att)); sc = sc_heap.data(); }
-                        float ms_v = -1e30f;
-                        for (int idx = 0; idx < n_att; ++idx) {
-                            const int t = use_sparse ? sel_pos[static_cast<std::size_t>(idx)] : idx;
-                            const std::size_t hs = static_cast<std::size_t>(t) * GQA_KV_HEADS + static_cast<std::size_t>(kvh);
-                            sc[static_cast<std::size_t>(idx)] = q4_dot_f32_i8(qh, kc + hs * GQA_HDIM, ks[hs], GQA_HDIM) * GQA_SCALE;
-                            if (sc[static_cast<std::size_t>(idx)] > ms_v) ms_v = sc[static_cast<std::size_t>(idx)];
+                    for (int grp = 0; grp < GQA_Q_HEADS / 4; ++grp) {
+                        const int h0 = grp * 4;
+                        const float *qhs[4], *ghs[4];
+                        float *ohs[4];
+                        for (int gg = 0; gg < 4; ++gg) {
+                            qhs[gg] = q_cur + (h0 + gg) * GQA_HDIM;
+                            ghs[gg] = g_cur + (h0 + gg) * GQA_HDIM;
+                            ohs[gg] = b_ao[b] + (h0 + gg) * GQA_HDIM;
                         }
-                        float se = 0.0f;
-                        for (int idx = 0; idx < n_att; ++idx) { sc[static_cast<std::size_t>(idx)] = std::exp(sc[static_cast<std::size_t>(idx)] - ms_v); se += sc[static_cast<std::size_t>(idx)]; }
-                        const float inv_e = 1.0f / se;
-                        std::memset(oh, 0, GQA_HDIM * sizeof(float));
-                        for (int idx = 0; idx < n_att; ++idx) {
-                            const int t = use_sparse ? sel_pos[static_cast<std::size_t>(idx)] : idx;
-                            const std::size_t hs = static_cast<std::size_t>(t) * GQA_KV_HEADS + static_cast<std::size_t>(kvh);
-                            q4_fmadd_i8_to_f32(sc[static_cast<std::size_t>(idx)] * inv_e, vc + hs * GQA_HDIM, vs[hs], oh, GQA_HDIM);
-                        }
-                        for (int d = 0; d < GQA_HDIM; d += 8) {
-                            _mm256_storeu_ps(oh + d, _mm256_mul_ps(_mm256_loadu_ps(oh + d), q4_sigmoid_avx2(_mm256_loadu_ps(gh + d))));
-                        }
+                        qwen4_qsa_f32_i8_gqa4(qhs, ghs, kc, ks, vc, vs, h0 / 8, GQA_KV_HEADS, GQA_HDIM,
+                                              GQA_SCALE, use_sparse ? sel_pos.data() : nullptr, n_att, 0, ohs);
                     }
                 }
                 if (profile_dense) { const double t1 = now_ms(); st.dense_qsa_ms += (t1 - tp_s); tp_s = t1; }
@@ -2063,12 +2374,11 @@ struct Qwen4MoeRuntime {
                     for (int b = 0; b < B; ++b) std::memcpy(b_blk_out[b], gpu_o + static_cast<std::size_t>(b) * D_MODEL, D_MODEL * sizeof(float));
                     if (profile_dense) { st.dense_gemm_ms += (now_ms() - tp_s); }
                 } else {
-                    #pragma omp parallel for schedule(static) num_threads(std::min(num_threads, B)) if (B > 1 && num_threads > 1)
-                    for (int b = 0; b < B; ++b) {
-                        prepare_a2_4l_tile256_act(b_ao[b], 4096, true, q4_layer_seed(l, 1), bact_4096[b], sq->inv_s_out);
-                    }
-                    if (profile_dense) { const double t1 = now_ms(); st.dense_prep_ms += (t1 - tp_s); tp_s = t1; }
-                    gemm_a2_8l_tile256_batch_raw(L.c_attn_o, D_MODEL, 4096, bact_4096, B, pblk, num_threads);
+                    A2Gemm8lMatDesc omats[1] = {
+                        {L.c_attn_o, D_MODEL, 4096, pblk}
+                    };
+                    prepare_and_gemm_a2_8l_multi(pao, B, 4096, q4_layer_seed(l, 1), sq->inv_s_out,
+                                                 bact_4096, omats, 1, num_threads);
                     if (profile_dense) { st.dense_gemm_ms += (now_ms() - tp_s); }
                 }
             }
@@ -2106,7 +2416,8 @@ struct Qwen4MoeRuntime {
             }
 
             constexpr int MAX_UNIQ = MAX_VB * TOP_K; // 48
-            struct BExpUse { int b; float w; };
+            struct BExpUse { int b; float w; int k; };
+            const std::size_t tok_term_stride = static_cast<std::size_t>(TOP_K + 1) * D_MODEL;
             std::array<int, MAX_UNIQ> uniq_e{};
             std::array<int, MAX_UNIQ> uniq_cnt{};
             std::array<std::array<BExpUse, MAX_VB>, MAX_UNIQ> uniq_uses{};
@@ -2115,7 +2426,6 @@ struct Qwen4MoeRuntime {
             float tok_orig_wsum[MAX_VB]{};
 
             for (int b = 0; b < B; ++b) {
-                std::memset(b_moe_acc[b], 0, D_MODEL * sizeof(float));
                 float rmax = rlog[b][0];
                 for (int e = 1; e < N_EXPERTS; ++e) if (rlog[b][e] > rmax) rmax = rlog[b][e];
                 float rsum = 0.0f;
@@ -2143,7 +2453,7 @@ struct Qwen4MoeRuntime {
                     int u = -1;
                     for (int i = 0; i < n_uniq; ++i) if (uniq_e[static_cast<std::size_t>(i)] == eid) { u = i; break; }
                     if (u < 0) { u = n_uniq++; uniq_e[static_cast<std::size_t>(u)] = eid; uniq_cnt[static_cast<std::size_t>(u)] = 0; }
-                    uniq_uses[static_cast<std::size_t>(u)][static_cast<std::size_t>(uniq_cnt[static_cast<std::size_t>(u)]++)] = {b, w};
+                    uniq_uses[static_cast<std::size_t>(u)][static_cast<std::size_t>(uniq_cnt[static_cast<std::size_t>(u)]++)] = {b, w, k};
                 }
                 float sd = 0.0f;
                 for (int k = 0; k < D_MODEL; ++k) sd += L.shexp_gate_w[static_cast<std::size_t>(k)] * b_mixed_x[b][k];
@@ -2221,31 +2531,72 @@ struct Qwen4MoeRuntime {
 
             // Wave 9.3 MoE-SpeQ: Fire zero-thread async io_uring batch BEFORE prepare_a2_4l_tile256_act
             // so NVMe DMA overlaps with BOTH FWHT-256/LUT activation prep AND the Shared+Hot OpenMP pool!
-            const int n_cold_wave1 = std::min(n_cold, 16);
+            // Zero-copy: claim evictable hot slots up front (excluding this batch's hot experts) so the
+            // O_DIRECT read lands directly in Hugepage hot RAM instead of cold_rx_bufs + memcpy.
+            const int n_cold_wave1 = std::min(n_cold, COLD_WAVE);
+            int cold_slot[MAX_UNIQ];
+            for (int ci = 0; ci < MAX_UNIQ; ++ci) cold_slot[ci] = -1;
             if (n_cold_wave1 > 0) {
                 std::vector<IoReadReq> reqs(static_cast<std::size_t>(n_cold_wave1));
+                bool avoid_slot[256]{};
+                const uint8_t *hot_base = pinned_hot_ram ? hot_exp_ram[static_cast<std::size_t>(l)].data() : nullptr;
+                if (hot_base) {
+                    for (int hi = 0; hi < n_hot; ++hi) {
+                        const int eid = uniq_e[static_cast<std::size_t>(hot_u[hi])];
+                        const int slot = L.exp_to_slot[static_cast<std::size_t>(eid)];
+                        if (slot >= 0) avoid_slot[static_cast<std::size_t>(slot)] = true;
+                    }
+                }
                 for (int ci = 0; ci < n_cold_wave1; ++ci) {
                     const int eid = uniq_e[static_cast<std::size_t>(cold_u[ci])];
                     const int rnk = L.exp_to_rank[static_cast<std::size_t>(eid)];
-                    reqs[static_cast<std::size_t>(ci)] = {cache.expert_file_offset(l, rnk), cold_rx_bufs[static_cast<std::size_t>(ci)].data(), layer_eb};
+                    const int slot = hot_base ? pick_hot_victim(L, avoid_slot) : -1;
+                    uint8_t *dst;
+                    if (slot >= 0) {
+                        cold_slot[ci] = slot;
+                        avoid_slot[static_cast<std::size_t>(slot)] = true;
+                        assign_hot_slot(L, slot, eid);
+                        dst = const_cast<uint8_t *>(hot_base) + static_cast<std::size_t>(slot) * layer_eb;
+                    } else {
+                        dst = cold_rx_bufs[static_cast<std::size_t>(ci)].data();
+                    }
+                    reqs[static_cast<std::size_t>(ci)] = {cache.expert_file_offset(l, rnk), dst, layer_eb};
                 }
                 cold_io->submit_batch(reqs);
             }
 
-            #pragma omp parallel for schedule(static) num_threads(std::min(num_threads, B)) if (B > 1 && num_threads > 1)
-            for (int b = 0; b < B; ++b) {
-                prepare_a2_4l_tile256_act(b_mixed_x[b], D_MODEL, true, q4_layer_seed(l, 2), bact_2048[b], sq->inv_s_moe);
+            // 1-Barrier Parallel Pool: prep + shared/hot experts in one persistent team (saves one fork/join/layer).
+            // Canonical per-rank slots per token: bit-exact with B=1 decode.
+            const int nt = std::clamp(num_threads, 1, MAX_THREADS);
+            float *bmterms = moe_terms.data();
+            {
+                bool slot_written[MAX_VB][TOP_K + 1]{};
+                for (int b = 0; b < B; ++b) slot_written[b][0] = true; // shared expert
+                for (int u = 0; u < n_uniq; ++u) {
+                    const int cnt = uniq_cnt[static_cast<std::size_t>(u)];
+                    for (int j = 0; j < cnt; ++j) {
+                        const auto &use = uniq_uses[static_cast<std::size_t>(u)][static_cast<std::size_t>(j)];
+                        slot_written[use.b][use.k + 1] = true;
+                    }
+                }
+                for (int b = 0; b < B; ++b) {
+                    for (int slot = 0; slot <= TOP_K; ++slot) {
+                        if (!slot_written[b][slot]) {
+                            std::memset(bmterms + static_cast<std::size_t>(b) * tok_term_stride
+                                        + static_cast<std::size_t>(slot) * D_MODEL,
+                                        0, D_MODEL * sizeof(float));
+                        }
+                    }
+                }
             }
-
-            // 1-Barrier Parallel Pool: 1 Shared + all Hot Unique Experts (each read ONCE across all sharing tokens!)
-            const int nt = std::min(std::max(num_threads, 1), 4);
-            alignas(32) float thr_acc[4][MAX_VB][D_MODEL];
-            for (int t = 0; t < nt; ++t)
-                for (int b = 0; b < B; ++b) std::memset(thr_acc[t][b], 0, D_MODEL * sizeof(float));
 
             const int n_jobs = 1 + n_hot;
             #pragma omp parallel num_threads(nt) if (nt > 1 && n_jobs >= 2)
             {
+                #pragma omp for schedule(static)
+                for (int b = 0; b < B; ++b) {
+                    prepare_a2_4l_tile256_act(b_mixed_x[b], D_MODEL, true, q4_layer_seed(l, 2), bact_2048[b], sq->inv_s_moe);
+                }
                 const int tid = omp_get_thread_num();
                 A24LTile256Activation *loc_512 = thread_bact_512[tid];
                 alignas(32) float eg[MAX_VB][MOE_INTER], eu[MAX_VB][MOE_INTER], em[MAX_VB][MOE_INTER], eo[MAX_VB][D_MODEL];
@@ -2261,8 +2612,10 @@ struct Qwen4MoeRuntime {
                             prepare_a2_4l_tile256_act(em[b], MOE_INTER, true, q4_layer_seed(l, 3), loc_512[b], sq->inv_s_shexp_dn);
                         }
                         gemm_a2_8l_tile256_batch_raw(L.c_sh_d, D_MODEL, MOE_INTER, loc_512, B, peo, 1);
-                        for (int b = 0; b < B; ++b)
-                            for (int i = 0; i < D_MODEL; ++i) thr_acc[tid][b][i] += sh_gate[b] * eo[b][i];
+                        for (int b = 0; b < B; ++b) {
+                            float *term = bmterms + static_cast<std::size_t>(b) * tok_term_stride;
+                            for (int i = 0; i < D_MODEL; ++i) term[i] = sh_gate[b] * eo[b][i];
+                        }
                     } else {
                         const int u = hot_u[ji - 1];
                         const int eid = uniq_e[static_cast<std::size_t>(u)];
@@ -2285,21 +2638,20 @@ struct Qwen4MoeRuntime {
                         }
                         gemm_a2_8l_tile256_batch_raw(ep + dn_off, D_MODEL, MOE_INTER, loc_512, nb_g, peo, 1);
                         for (int j = 0; j < nb_g; ++j) {
-                            const int b = uniq_uses[static_cast<std::size_t>(u)][static_cast<std::size_t>(j)].b;
-                            const float w = uniq_uses[static_cast<std::size_t>(u)][static_cast<std::size_t>(j)].w;
-                            for (int i = 0; i < D_MODEL; ++i) thr_acc[tid][b][i] += w * eo[j][i];
+                            const auto &use = uniq_uses[static_cast<std::size_t>(u)][static_cast<std::size_t>(j)];
+                            const int b = use.b, k = use.k;
+                            const float w = use.w;
+                            float *term = bmterms + static_cast<std::size_t>(b) * tok_term_stride
+                                          + static_cast<std::size_t>(k + 1) * D_MODEL;
+                            for (int i = 0; i < D_MODEL; ++i) term[i] = w * eo[j][i];
                         }
                     }
                 }
             }
-            for (int t = 0; t < nt; ++t)
-                for (int b = 0; b < B; ++b)
-                    for (int i = 0; i < D_MODEL; ++i) b_moe_acc[b][i] += thr_acc[t][b][i];
-
             // Drain cold expert waves (16 per wave; usually 1 wave!)
             double io_this = 0.0;
-            for (int c_off = 0; c_off < n_cold; c_off += 16) {
-                const int cw = std::min(16, n_cold - c_off);
+            for (int c_off = 0; c_off < n_cold; c_off += COLD_WAVE) {
+                const int cw = std::min(COLD_WAVE, n_cold - c_off);
                 if (c_off > 0) {
                     std::vector<IoReadReq> reqs(static_cast<std::size_t>(cw));
                     for (int ci = 0; ci < cw; ++ci) {
@@ -2320,7 +2672,10 @@ struct Qwen4MoeRuntime {
                 for (int ci = 0; ci < cw; ++ci) {
                     const int u = cold_u[c_off + ci];
                     const int eid = uniq_e[static_cast<std::size_t>(u)];
-                    const uint8_t *ep = cold_rx_bufs[static_cast<std::size_t>(ci)].data();
+                    const int slot = (c_off == 0) ? cold_slot[ci] : -1;
+                    const uint8_t *ep = (slot >= 0)
+                        ? (hot_exp_ram[static_cast<std::size_t>(l)].data() + static_cast<std::size_t>(slot) * layer_eb)
+                        : cold_rx_bufs[static_cast<std::size_t>(ci)].data();
                     const int nb_g = uniq_cnt[static_cast<std::size_t>(u)];
                     const A24LTile256Activation *sub_in[MAX_VB];
                     for (int j = 0; j < nb_g; ++j) sub_in[j] = &bact_2048[uniq_uses[static_cast<std::size_t>(u)][static_cast<std::size_t>(j)].b];
@@ -2338,11 +2693,23 @@ struct Qwen4MoeRuntime {
                     }
                     gemm_a2_8l_tile256_batch_raw(ep + dn_off, D_MODEL, MOE_INTER, loc_512, nb_g, peo, num_threads);
                     for (int j = 0; j < nb_g; ++j) {
-                        const int b = uniq_uses[static_cast<std::size_t>(u)][static_cast<std::size_t>(j)].b;
-                        const float w = uniq_uses[static_cast<std::size_t>(u)][static_cast<std::size_t>(j)].w;
-                        for (int i = 0; i < D_MODEL; ++i) b_moe_acc[b][i] += w * eo[j][i];
+                        const auto &use = uniq_uses[static_cast<std::size_t>(u)][static_cast<std::size_t>(j)];
+                        const int b = use.b, k = use.k;
+                        const float w = use.w;
+                        float *term = bmterms + static_cast<std::size_t>(b) * tok_term_stride
+                                      + static_cast<std::size_t>(k + 1) * D_MODEL;
+                        for (int i = 0; i < D_MODEL; ++i) term[i] = w * eo[j][i];
                     }
-                    promote_expert_2q_lru(L, l, eid, ep);
+                    if (slot < 0) promote_expert_2q_lru(L, l, eid, ep);
+                }
+            }
+            for (int b = 0; b < B; ++b) {
+                float *acc = b_moe_acc[b];
+                for (int i = 0; i < D_MODEL; ++i) acc[i] = 0.0f;
+                const float *base = bmterms + static_cast<std::size_t>(b) * tok_term_stride;
+                for (int slot = 0; slot <= TOP_K; ++slot) {
+                    const float *term = base + static_cast<std::size_t>(slot) * D_MODEL;
+                    for (int i = 0; i < D_MODEL; ++i) acc[i] += term[i];
                 }
             }
             st.io_wait_ms += io_this;
@@ -2387,15 +2754,28 @@ struct Qwen4MoeRuntime {
         // 3) Final HC Head Mixer + lm_head (all B tokens for verify, or last token only for prefill!)
         if (compute_logits_all) {
             const double tlm0 = now_ms();
-            for (int b0 = 0; b0 < B; b0 += 4) {
-                qwen4_hc_mix_batch(pres + b0, std::min(4, B - b0), hc_head_norm.data(), nullptr,
-                                   hc_head_down_ram.data(), hc_head_up_ram.data(),
-                                   D_MODEL, HC_MULT, HC_LR, rms_eps, pmix + b0, nullptr, num_threads);
+            // Head output_hc_down/up are BF16 (type 30), not Q8_0; use the exact mixer with real types.
+            if (B > 1 && t_hc_hd == 30 && t_hc_hu == 30) {
+                const float *rhp[MAX_VB];
+                float *mop[MAX_VB];
+                for (int b = 0; b < B; ++b) { rhp[b] = b_res_hc[b]; mop[b] = b_mixed_x[b]; }
+                qwen4_hc_mix_bf16_batch(rhp, B, hc_head_norm.data(), hc_head_down_ram.data(), hc_head_up_ram.data(),
+                                        D_MODEL, HC_MULT, HC_LR, rms_eps, mop, num_threads);
+            } else {
+                for (int b = 0; b < B; ++b) {
+                    qwen4_hc_mix(b_res_hc[b], hc_head_norm.data(), nullptr, 0,
+                                 hc_head_down_ram.data(), t_hc_hd, hc_head_up_ram.data(), t_hc_hu,
+                                 nullptr, 0, D_MODEL, HC_MULT, HC_LR, rms_eps, b_mixed_x[b], nullptr, num_threads);
+                }
             }
-            float *blog[MAX_VB];
-            for (int b = 0; b < B; ++b) blog[b] = batch_logits[b].data();
-            run_lm_head_batch(cmix, B, blog);
-            std::memcpy(logits.data(), batch_logits[B - 1].data(), static_cast<std::size_t>(vocab_size) * sizeof(float));
+            if (lm_batch_argmax_only && output_type == 14 && use_1bit_lm_head && lm_1bit_sieve.loaded) {
+                lm_1bit_sieve.forward_q6k_1bit_sieve_batch_argmax(output_ram.data(), cmix, B, lm_batch_argmax, num_threads, sieve_k_cand);
+            } else {
+                float *blog[MAX_VB];
+                for (int b = 0; b < B; ++b) blog[b] = batch_logits[b].data();
+                run_lm_head_batch(cmix, B, blog);
+                std::memcpy(logits.data(), batch_logits[B - 1].data(), static_cast<std::size_t>(vocab_size) * sizeof(float));
+            }
             st.lm_head_ms = now_ms() - tlm0;
         } else if (compute_last_logit) {
             const double tlm0 = now_ms();
@@ -2416,6 +2796,44 @@ struct Qwen4MoeRuntime {
         return st;
     }
 
+    // Minimum batch for selecting the Vulkan prefill path.
+    // Default preserves the original behavior (48 tokens).
+    static int igpu_min_prefill_batch() noexcept {
+        static const int value = []() noexcept {
+            constexpr int kDefault = 48;
+            const char *raw = std::getenv("N100_IGPU_MIN_B");
+
+            if (!raw || !*raw) {
+                return kDefault;
+            }
+
+            char *end = nullptr;
+            const long parsed = std::strtol(raw, &end, 10);
+
+            if (end == raw || *end != '\0' ||
+                parsed < 32 || parsed > IgpuA2PrefillEngine::MAX_B) {
+                std::fprintf(
+                    stderr,
+                    "[iGPU-PREFILL] Invalid N100_IGPU_MIN_B='%s'; "
+                    "expected 32..%d. Using default %d.\n",
+                    raw, IgpuA2PrefillEngine::MAX_B, kDefault
+                );
+                return kDefault;
+            }
+
+            std::fprintf(
+                stderr,
+                "[iGPU-PREFILL] Minimum batch: %ld tokens "
+                "(default: %d).\n",
+                parsed, kDefault
+            );
+
+            return static_cast<int>(parsed);
+        }();
+
+        return value;
+    }
+
     // Zero-Copy Intel UHD 24 EU Xe-LP Vulkan 1.6 DP4A Hybrid Prefill Chunk (B in 16..64)!
     //   - Offloads ALL 40 layers of dense A2-8L projections (QKV+Gate, ssm_out, Q+K+V, attn_o) to iGPU (0 extra weight RAM!)
     //   - Keeps CPU Gracemont cores cool (Thermal Decoupling -> prevents 90C PL1 throttling before decode!)
@@ -2423,10 +2841,21 @@ struct Qwen4MoeRuntime {
     //   - Writes exact [B x 8192] trunk residuals into `out_h_chunk` for exact blk.40 MTP KV priming!
     Qwen4StepStats forward_prefill_igpu_chunk(
         const int32_t *token_ids, int B, int start_pos, bool compute_last_logit,
-        std::vector<float> &out_h_chunk, std::vector<float> *out_df_aux_chunk = nullptr) {
+        std::vector<float> &out_h_chunk, std::vector<float> *out_df_aux_chunk = nullptr,
+        Qwen4PrefillPipeline *pipe = nullptr, int pipe_slot = 0) {
         assert(igpu_prefill.ready && B >= 1 && B <= IgpuA2PrefillEngine::MAX_B && start_pos + B <= max_seq_len);
         const double t0 = now_ms();
         Qwen4StepStats st{};
+        auto run_gpu_capture = [&](const float *X, int K, bool fwht, uint64_t seed, const float *inv,
+                                   const IgpuA2PrefillEngine::MatDispatch *ms, int n_mats) -> const float * {
+            if (!pipe) {
+                igpu_prefill.run_dense_8l_multi(X, B, K, fwht, seed, inv, num_threads, ms, n_mats, -1, 0);
+                return igpu_prefill.y_f32_ptr(0);
+            }
+            std::lock_guard<std::mutex> lk(pipe->gpu_mu);
+            igpu_prefill.run_dense_8l_multi(X, B, K, fwht, seed, inv, num_threads, ms, n_mats, -1, pipe_slot);
+            return igpu_prefill.y_f32_ptr(pipe_slot);
+        };
 
         if (static_cast<int>(token_history.size()) < start_pos + B) {
             token_history.resize(static_cast<std::size_t>(start_pos + B), 0);
@@ -2438,7 +2867,7 @@ struct Qwen4MoeRuntime {
         std::vector<float> DN_OUT(static_cast<std::size_t>(B) * 4096ULL);
         std::vector<float> ATTN_INJ(static_cast<std::size_t>(B) * HC_MULT);
         std::vector<float> FFN_INJ(static_cast<std::size_t>(B) * HC_MULT);
-        std::vector<float> MOE_ACC(static_cast<std::size_t>(B) * D_MODEL);
+        std::vector<float> MOE_TERMS(static_cast<std::size_t>(B) * (TOP_K + 1) * D_MODEL);
         std::vector<float> SH_GATE(static_cast<std::size_t>(B));
         std::vector<float> RLOG(static_cast<std::size_t>(B) * N_EXPERTS);
         std::vector<A24LTile256Activation> all_act_2048(static_cast<std::size_t>(B));
@@ -2454,7 +2883,43 @@ struct Qwen4MoeRuntime {
         constexpr float DN_Q_SCALE = 1.0f / 11.3137085f;
         constexpr float GQA_SCALE  = 1.0f / 16.0f;
 
+        // Reusable per-chunk scratch: avoids re-allocating multi-MB per-layer buffers (mmap/page-fault churn).
+        std::vector<float> qkv_conv_scratch(static_cast<std::size_t>(B) * 8192ULL);
+        std::vector<float> ba_all_scratch(static_cast<std::size_t>(B) * 64ULL);
+        std::vector<float> Q_ALL_scratch(static_cast<std::size_t>(B) * 4096ULL);
+        std::vector<float> G_ALL_scratch(static_cast<std::size_t>(B) * 4096ULL);
+        std::vector<float> IDXK_ALL_scratch(max_seq_len > QSA_TOP_K ? static_cast<std::size_t>(B) * QSA_IDX_DIM : 0ULL);
+        struct GExpUse { int b; float w; int k; };
+        struct PrefJob { int ei; int g0; int nb; };
+        std::array<std::vector<GExpUse>, N_EXPERTS> exp_groups_scratch;
+        std::vector<int> hot_eids_scratch, cold_eids_scratch, cold_slot_scratch;
+        std::vector<int> sel_slot_scratch, sel_ci_scratch;
+        std::vector<IoReadReq> reqs_scratch;
+        std::vector<int> cold_done_scratch;
+        std::vector<BlockQ8_0> router_xq_scratch(static_cast<std::size_t>(B) * (D_MODEL / 32));
+        std::vector<int> router_top_e_scratch(static_cast<std::size_t>(B) * TOP_K);
+        std::vector<float> router_top_w_scratch(static_cast<std::size_t>(B) * TOP_K);
+        std::vector<int> router_kact_scratch(static_cast<std::size_t>(B));
+        std::vector<PrefJob> hot_jobs_scratch, cold_jobs_scratch;
+        hot_eids_scratch.reserve(N_EXPERTS); cold_eids_scratch.reserve(N_EXPERTS);
+        hot_jobs_scratch.reserve(static_cast<std::size_t>(N_EXPERTS) * 2ULL);
+        cold_jobs_scratch.reserve(COLD_WAVE * 2);
+        reqs_scratch.reserve(COLD_WAVE);
+        cold_done_scratch.reserve(COLD_WAVE);
+
+        auto signal_attn_state = [&](int l) {
+            if (pipe && pipe_slot == 0) {
+                std::lock_guard<std::mutex> lk(pipe->cv_mu);
+                pipe->state_layers_a = l + 1;
+                pipe->cv.notify_all();
+            }
+        };
         for (int l = 0; l < N_LAYERS; ++l) {
+            if (pipe && pipe_slot == 1) {
+                std::unique_lock<std::mutex> lk(pipe->cv_mu);
+                pipe->cv.wait(lk, [&]() { return pipe->error != nullptr || pipe->state_layers_a > l; });
+                if (pipe->error) return st;
+            }
             auto &L = layers[static_cast<std::size_t>(l)];
             const Qwen35LayerSmoothScales *sq = &cache.smooth_scales(l);
 
@@ -2571,6 +3036,7 @@ struct Qwen4MoeRuntime {
             }
 
             const double td0 = now_ms();
+            const float *gpu_blk_out_ptr = nullptr;
             if (!L.is_full_attn) {
                 // iGPU Submit #1: Fused QKV [8192x2048] + Gate [4096x2048] across all B tokens!
                 IgpuA2PrefillEngine::MatDispatch ms[2] = {
@@ -2578,12 +3044,12 @@ struct Qwen4MoeRuntime {
                     {L.c_attn_gate, 4096, static_cast<uint32_t>(B) * 8192U, 4096}
                 };
                 const double tg0 = prefill_prof.enabled ? now_ms() : 0.0;
-                igpu_prefill.run_dense_8l_multi(MIXED_X.data(), B, D_MODEL, true, q4_layer_seed(l, 0),
-                                                sq->inv_s_attn, num_threads, ms, 2);
+                const float *gpu_base = run_gpu_capture(MIXED_X.data(), D_MODEL, true, q4_layer_seed(l, 0),
+                                                        sq->inv_s_attn, ms, 2);
                 const double tdn0 = prefill_prof.enabled ? now_ms() : 0.0;
                 if (prefill_prof.enabled) { prefill_prof.igpu_compute_ms += (tdn0 - tg0); prefill_prof.igpu_submits++; }
-                const float *gpu_qkv = igpu_prefill.y_f32_ptr();
-                const float *gpu_z   = gpu_qkv + static_cast<std::size_t>(B) * 8192ULL;
+                const float *gpu_qkv = gpu_base;
+                const float *gpu_z   = gpu_base + static_cast<std::size_t>(B) * 8192ULL;
 
                 const int dli = dn_idx[static_cast<std::size_t>(l)];
                 float *cs0 = dn_conv_state.data() + static_cast<std::size_t>(dli) * 3ULL * 8192ULL;
@@ -2591,13 +3057,26 @@ struct Qwen4MoeRuntime {
                 float *cs2 = cs0 + 16384;
                 uint16_t *S_layer = dn_state.data() + static_cast<std::size_t>(dli) * DN_V_HEADS * 16384ULL;
 
-                std::vector<float> qkv_conv(static_cast<std::size_t>(B) * 8192ULL);
-                std::vector<float> ba_all(static_cast<std::size_t>(B) * 64ULL);
+                std::vector<float> &qkv_conv = qkv_conv_scratch;
+                std::vector<float> &ba_all = ba_all_scratch;
 
-                #pragma omp parallel for schedule(static) num_threads(num_threads)
-                for (int b = 0; b < B; ++b) {
-                    gemv_ggml_avx2(L.ssm_ba_ram.data(), L.t_ssm_ba, MIXED_X.data() + static_cast<std::size_t>(b) * D_MODEL,
-                                   ba_all.data() + static_cast<std::size_t>(b) * 64ULL, 64, D_MODEL, 1);
+                if (L.t_ssm_ba == 30 || L.t_ssm_ba == 8) {
+                    const float *pxb[256];
+                    float *pyb[256];
+                    for (int b = 0; b < B; ++b) {
+                        pxb[b] = MIXED_X.data() + static_cast<std::size_t>(b) * D_MODEL;
+                        pyb[b] = ba_all.data() + static_cast<std::size_t>(b) * 64ULL;
+                    }
+                    for (int b0 = 0; b0 < B; b0 += 4) {
+                        if (L.t_ssm_ba == 30) gemm_bf16_avx2_batch(L.ssm_ba_ram.data(), 64, D_MODEL, pxb + b0, std::min(4, B - b0), pyb + b0, num_threads);
+                        else gemm_q8_0_vnni_batch(L.ssm_ba_ram.data(), pxb + b0, std::min(4, B - b0), pyb + b0, 64, D_MODEL, num_threads);
+                    }
+                } else {
+                    #pragma omp parallel for schedule(static) num_threads(num_threads)
+                    for (int b = 0; b < B; ++b) {
+                        gemv_ggml_avx2(L.ssm_ba_ram.data(), L.t_ssm_ba, MIXED_X.data() + static_cast<std::size_t>(b) * D_MODEL,
+                                       ba_all.data() + static_cast<std::size_t>(b) * 64ULL, 64, D_MODEL, 1);
+                    }
                 }
 
                 // Strip-mined causal conv1d + SiLU (256-ch strips -> contiguous L1D!)
@@ -2607,15 +3086,29 @@ struct Qwen4MoeRuntime {
                     std::memcpy(s0, cs0 + c0, 256 * sizeof(float));
                     std::memcpy(s1, cs1 + c0, 256 * sizeof(float));
                     std::memcpy(s2, cs2 + c0, 256 * sizeof(float));
+                    const float *tw0 = L.ssm_conv1d_t.data();
+                    const float *tw1 = tw0 + 8192;
+                    const float *tw2 = tw1 + 8192;
+                    const float *tw3 = tw2 + 8192;
                     for (int b = 0; b < B; ++b) {
                         const float *src = gpu_qkv + static_cast<std::size_t>(b) * 8192ULL + c0;
                         float *dst = qkv_conv.data() + static_cast<std::size_t>(b) * 8192ULL + c0;
-                        for (int i = 0; i < 256; ++i) {
-                            const float cur = src[i];
-                            const float *cw = L.ssm_conv1d.data() + static_cast<std::size_t>(c0 + i) * 4ULL;
-                            const float acc = cw[0] * s0[i] + cw[1] * s1[i] + cw[2] * s2[i] + cw[3] * cur;
-                            s0[i] = s1[i]; s1[i] = s2[i]; s2[i] = cur;
-                            dst[i] = q4_silu(acc);
+                        for (int i = 0; i < 256; i += 8) {
+                            const int off = c0 + i;
+                            const __m256 cur = _mm256_loadu_ps(src + i);
+                            const __m256 v0 = _mm256_load_ps(s0 + i);
+                            const __m256 v1 = _mm256_load_ps(s1 + i);
+                            const __m256 v2 = _mm256_load_ps(s2 + i);
+                            __m256 acc = _mm256_mul_ps(_mm256_loadu_ps(tw1 + off), v1);
+                            acc = _mm256_fmadd_ps(_mm256_loadu_ps(tw0 + off), v0, acc);
+                            acc = _mm256_fmadd_ps(_mm256_loadu_ps(tw2 + off), v2, acc);
+                            acc = _mm256_fmadd_ps(_mm256_loadu_ps(tw3 + off), cur, acc);
+                            _mm256_store_ps(s0 + i, v1);
+                            _mm256_store_ps(s1 + i, v2);
+                            _mm256_store_ps(s2 + i, cur);
+                            alignas(32) float av[8];
+                            _mm256_store_ps(av, acc);
+                            for (int j = 0; j < 8; ++j) dst[i + j] = q4_silu(av[j]);
                         }
                     }
                     std::memcpy(cs0 + c0, s0, 256 * sizeof(float));
@@ -2685,13 +3178,14 @@ struct Qwen4MoeRuntime {
                         _mm_storeu_si128(reinterpret_cast<__m128i *>(S + i), _mm256_cvtps_ph(_mm256_load_ps(S_loc + i), _MM_FROUND_TO_NEAREST_INT));
                     }
                 }
+                signal_attn_state(l);
 
                 // iGPU Submit #2: ssm_out [2048x4096] across all B tokens!
                 const double tg1 = prefill_prof.enabled ? now_ms() : 0.0;
                 if (prefill_prof.enabled) prefill_prof.cpu_deltanet_ms += (tg1 - tdn0);
                 IgpuA2PrefillEngine::MatDispatch mo = {L.c_ssm_out, D_MODEL, 0, D_MODEL};
-                igpu_prefill.run_dense_8l_multi(DN_OUT.data(), B, 4096, true, q4_layer_seed(l, 1),
-                                                sq->inv_s_out, num_threads, &mo, 1);
+                gpu_blk_out_ptr = run_gpu_capture(DN_OUT.data(), 4096, true, q4_layer_seed(l, 1),
+                                                  sq->inv_s_out, &mo, 1);
                 if (prefill_prof.enabled) { prefill_prof.igpu_compute_ms += (now_ms() - tg1); prefill_prof.igpu_submits++; }
             } else {
                 // ---- QSA Attention: iGPU Submit #1 (Q [8192] + K [512] + V [512]) ----
@@ -2702,13 +3196,13 @@ struct Qwen4MoeRuntime {
                     {L.c_attn_v, 512,  static_cast<uint32_t>(B) * 8704U,   512}
                 };
                 const double tg0 = prefill_prof.enabled ? now_ms() : 0.0;
-                igpu_prefill.run_dense_8l_multi(MIXED_X.data(), B, D_MODEL, true, q4_layer_seed(l, 0),
-                                                sq->inv_s_attn, num_threads, ms, 3);
+                const float *gpu_base = run_gpu_capture(MIXED_X.data(), D_MODEL, true, q4_layer_seed(l, 0),
+                                                        sq->inv_s_attn, ms, 3);
                 const double tqsa0 = prefill_prof.enabled ? now_ms() : 0.0;
                 if (prefill_prof.enabled) { prefill_prof.igpu_compute_ms += (tqsa0 - tg0); prefill_prof.igpu_submits++; }
-                const float *gpu_q = igpu_prefill.y_f32_ptr();
-                const float *gpu_k = gpu_q + static_cast<std::size_t>(B) * 8192ULL;
-                const float *gpu_v = gpu_q + static_cast<std::size_t>(B) * 8704ULL;
+                const float *gpu_q = gpu_base;
+                const float *gpu_k = gpu_base + static_cast<std::size_t>(B) * 8192ULL;
+                const float *gpu_v = gpu_base + static_cast<std::size_t>(B) * 8704ULL;
 
                 int8_t   *kc = k_cache[static_cast<std::size_t>(gqi)].data();
                 int8_t   *vc = v_cache[static_cast<std::size_t>(gqi)].data();
@@ -2716,9 +3210,9 @@ struct Qwen4MoeRuntime {
                 uint16_t *vs = v_scale[static_cast<std::size_t>(gqi)].data();
 
                 // Wave 8B: Parallel Q/K norm + RoPE + INT8 KV quantize + idx_k across all B tokens
-                std::vector<float> Q_ALL(static_cast<std::size_t>(B) * 4096ULL);
-                std::vector<float> G_ALL(static_cast<std::size_t>(B) * 4096ULL);
-                std::vector<float> IDXK_ALL(max_seq_len > QSA_TOP_K ? static_cast<std::size_t>(B) * QSA_IDX_DIM : 0ULL);
+                std::vector<float> &Q_ALL = Q_ALL_scratch;
+                std::vector<float> &G_ALL = G_ALL_scratch;
+                std::vector<float> &IDXK_ALL = IDXK_ALL_scratch;
                 #pragma omp parallel for schedule(static) num_threads(num_threads)
                 for (int b = 0; b < B; ++b) {
                     const int pos = start_pos + b;
@@ -2771,6 +3265,8 @@ struct Qwen4MoeRuntime {
                         }
                     }
                 }
+
+                signal_attn_state(l);
 
                 // Wave 8B: Tiled Flash-QSA with AVX-VNNI (vpdpbusd) & Online Softmax
                 if (start_pos + B <= QSA_TOP_K) {
@@ -2832,15 +3328,16 @@ struct Qwen4MoeRuntime {
                 const double tg1 = prefill_prof.enabled ? now_ms() : 0.0;
                 if (prefill_prof.enabled) prefill_prof.cpu_qsa_ms += (tg1 - tqsa0);
                 IgpuA2PrefillEngine::MatDispatch mo = {L.c_attn_o, D_MODEL, 0, D_MODEL};
-                igpu_prefill.run_dense_8l_multi(DN_OUT.data(), B, 4096, true, q4_layer_seed(l, 1),
-                                                sq->inv_s_out, num_threads, &mo, 1);
+                gpu_blk_out_ptr = run_gpu_capture(DN_OUT.data(), 4096, true, q4_layer_seed(l, 1),
+                                                  sq->inv_s_out, &mo, 1);
                 if (prefill_prof.enabled) { prefill_prof.igpu_compute_ms += (now_ms() - tg1); prefill_prof.igpu_submits++; }
             }
             st.dense_ms += (now_ms() - td0);
 
             // Post-Attention HC Combine (directly from iGPU y_f32_ptr()!) + Pre-FFN HC Mix
             const double th1 = now_ms();
-            const float *gpu_blk_out = igpu_prefill.y_f32_ptr();
+            const float *gpu_blk_out = gpu_blk_out_ptr;
+            #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1 && B > 1)
             for (int b = 0; b < B; ++b) {
                 qwen4_hc_combine(out_h_chunk.data() + static_cast<std::size_t>(b) * HC_DIM,
                                  gpu_blk_out + static_cast<std::size_t>(b) * D_MODEL,
@@ -2873,15 +3370,15 @@ struct Qwen4MoeRuntime {
 
             // ---- Cross-64-Token Grouped MoE (1 DDR4/NVMe read per unique expert across ALL B=64 tokens!) ----
             const double tm0 = now_ms();
-            for (int b0 = 0; b0 < B; b0 += 4) {
-                const int nb = std::min(4, B - b0);
-                const float *px[4]; float *py[4];
-                for (int j = 0; j < nb; ++j) {
-                    px[j] = MIXED_X.data() + static_cast<std::size_t>(b0 + j) * D_MODEL;
-                    py[j] = RLOG.data()    + static_cast<std::size_t>(b0 + j) * N_EXPERTS;
-                }
-                gemm_q8_0_vnni_batch(L.router_q8.data(), px, nb, py, N_EXPERTS, D_MODEL, num_threads);
+            if (pipe && pipe_slot == 1) {
+                std::unique_lock<std::mutex> lk(pipe->cv_mu);
+                pipe->cv.wait(lk, [&]() { return pipe->error != nullptr || pipe->done_layers_a > l; });
+                if (pipe->error) return st;
             }
+            std::unique_lock<std::mutex> moe_pipe_lock;
+            if (pipe) moe_pipe_lock = std::unique_lock<std::mutex>(pipe->moe_mu);
+            router_gemm_q8_fused(L.router_q8.data(), MIXED_X.data(), B, RLOG.data(),
+                                 N_EXPERTS, D_MODEL, num_threads, router_xq_scratch.data());
 
             #pragma omp parallel for schedule(static) num_threads(num_threads)
             for (int b = 0; b < B; ++b) {
@@ -2892,8 +3389,9 @@ struct Qwen4MoeRuntime {
                 prepare_a2_4l_tile256_act(mx, D_MODEL, true, q4_layer_seed(l, 2), all_act_2048[static_cast<std::size_t>(b)], sq->inv_s_moe);
             }
 
-            struct GExpUse { int b; float w; };
-            std::array<std::vector<GExpUse>, N_EXPERTS> exp_groups;
+            auto &exp_groups = exp_groups_scratch;
+            for (auto &eg : exp_groups) eg.clear();
+            #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1 && B > 1)
             for (int b = 0; b < B; ++b) {
                 float *rl = RLOG.data() + static_cast<std::size_t>(b) * N_EXPERTS;
                 float rmax = rl[0];
@@ -2905,9 +3403,19 @@ struct Qwen4MoeRuntime {
                 std::partial_sort(top8, top8 + TOP_K, top8 + N_EXPERTS, [](const auto &a, const auto &c) { return a.first > c.first; });
                 int top_e[TOP_K]; float top_w[TOP_K];
                 const int k_act = select_moe_top_p(top8, top_e, top_w, true);
+                router_kact_scratch[static_cast<std::size_t>(b)] = k_act;
+                for (int k = 0; k < k_act; ++k) {
+                    router_top_e_scratch[static_cast<std::size_t>(b) * TOP_K + k] = top_e[k];
+                    router_top_w_scratch[static_cast<std::size_t>(b) * TOP_K + k] = top_w[k];
+                }
+            }
+            for (int b = 0; b < B; ++b) {
+                const int k_act = router_kact_scratch[static_cast<std::size_t>(b)];
                 st.active_experts += k_act;
                 for (int k = 0; k < k_act; ++k) {
-                    exp_groups[static_cast<std::size_t>(top_e[k])].push_back({b, top_w[k]});
+                    const int e = router_top_e_scratch[static_cast<std::size_t>(b) * TOP_K + k];
+                    exp_groups[static_cast<std::size_t>(e)].push_back(
+                        {b, router_top_w_scratch[static_cast<std::size_t>(b) * TOP_K + k], k});
                 }
             }
 
@@ -2917,8 +3425,9 @@ struct Qwen4MoeRuntime {
                 ? (Q35_EXPERT_A2_8L_GATE_BYTES + Q35_EXPERT_A2_8L_UP_BYTES)
                 : (Q35_EXPERT_H25_GATE_BYTES   + Q35_EXPERT_H25_UP_BYTES);
 
-            std::vector<int> hot_eids, cold_eids;
-            hot_eids.reserve(N_EXPERTS); cold_eids.reserve(N_EXPERTS);
+            auto &hot_eids = hot_eids_scratch;
+            auto &cold_eids = cold_eids_scratch;
+            hot_eids.clear(); cold_eids.clear();
             for (int e = 0; e < N_EXPERTS; ++e) {
                 if (exp_groups[static_cast<std::size_t>(e)].empty()) continue;
                 const int cnt = static_cast<int>(exp_groups[static_cast<std::size_t>(e)].size());
@@ -2943,30 +3452,74 @@ struct Qwen4MoeRuntime {
                 prefill_prof.moe_hot_unique_sum    += static_cast<std::uint64_t>(hot_eids.size());
                 prefill_prof.moe_layer_chunks++;
             }
-            const int n_wave0 = std::min(16, n_cold_tot);
+            // Zero-copy cold ingest: claim evictable hot slots (excluding hot experts of this batch) so the
+            // O_DIRECT read lands straight in Hugepage hot RAM instead of cold_rx_bufs + memcpy promotion.
+            auto &cold_slot = cold_slot_scratch;
+            cold_slot.assign(static_cast<std::size_t>(n_cold_tot), -1);
+            bool direct_all = false;
+            if (pinned_hot_ram && hot_experts_per_layer > 0 && n_cold_tot > 0) {
+                bool avoid_slot[256]{};
+                for (int he : hot_eids) {
+                    const int slot = L.exp_to_slot[static_cast<std::size_t>(he)];
+                    if (slot >= 0) avoid_slot[static_cast<std::size_t>(slot)] = true;
+                }
+                auto &sel_slot = sel_slot_scratch;
+                auto &sel_ci = sel_ci_scratch;
+                sel_slot.clear(); sel_ci.clear();
+                bool ok = true;
+                for (int ci = 0; ci < n_cold_tot; ++ci) {
+                    const int eid = cold_eids[static_cast<std::size_t>(ci)];
+                    if (exp_groups[static_cast<std::size_t>(eid)].size() < 2) continue;
+                    const int v = pick_hot_victim(L, avoid_slot);
+                    if (v < 0) { ok = false; break; }
+                    avoid_slot[static_cast<std::size_t>(v)] = true;
+                    sel_slot.push_back(v);
+                    sel_ci.push_back(ci);
+                }
+                if (ok) {
+                    for (std::size_t k = 0; k < sel_slot.size(); ++k) {
+                        const int ci = sel_ci[k];
+                        assign_hot_slot(L, sel_slot[k], cold_eids[static_cast<std::size_t>(ci)]);
+                        cold_slot[static_cast<std::size_t>(ci)] = sel_slot[k];
+                    }
+                    direct_all = true;
+                }
+            }
+            (void)direct_all;
+            const uint8_t *hot_base = pinned_hot_ram ? hot_exp_ram[static_cast<std::size_t>(l)].data() : nullptr;
+            const int n_wave0 = std::min(COLD_WAVE, n_cold_tot);
             if (n_wave0 > 0) {
-                std::vector<IoReadReq> reqs(static_cast<std::size_t>(n_wave0));
+                auto &reqs = reqs_scratch;
+                reqs.resize(static_cast<std::size_t>(n_wave0));
                 for (int ci = 0; ci < n_wave0; ++ci) {
                     const int rnk = L.exp_to_rank[static_cast<std::size_t>(cold_eids[static_cast<std::size_t>(ci)])];
-                    reqs[static_cast<std::size_t>(ci)] = {cache.expert_file_offset(l, rnk), cold_rx_bufs[static_cast<std::size_t>(ci)].data(), layer_eb};
+                    const int slot = cold_slot[static_cast<std::size_t>(ci)];
+                    uint8_t *dst = (slot >= 0)
+                        ? (const_cast<uint8_t *>(hot_base) + static_cast<std::size_t>(slot) * layer_eb)
+                        : cold_rx_bufs[static_cast<std::size_t>(ci)].data();
+                    reqs[static_cast<std::size_t>(ci)] = {cache.expert_file_offset(l, rnk), dst, layer_eb};
                 }
                 cold_io->submit_batch(reqs);
             }
 
-            std::memset(MOE_ACC.data(), 0, static_cast<std::size_t>(B) * D_MODEL * sizeof(float));
+            // MOE_TERMS slots are all overwritten by shared/routed jobs when exact Top-8
+            // routing is active; reduction into HC combine happens later in parallel.
+            if (moe_top_p < 0.9999f) {
+                std::memset(MOE_TERMS.data(), 0, MOE_TERMS.size() * sizeof(float));
+            }
 
-            // Shared expert in B=4 L2-hot sub-batches across 3 threads
+            // Shared expert in B=8 L2-hot sub-batches across threads
             #pragma omp parallel num_threads(num_threads)
             {
                 const int tid = omp_get_thread_num();
                 A24LTile256Activation *loc_512 = thread_bact_512[tid];
-                alignas(32) float eg[4][MOE_INTER], eu[4][MOE_INTER], em[4][MOE_INTER], eo[4][D_MODEL];
-                float *peg[4] = {eg[0], eg[1], eg[2], eg[3]};
-                float *peu[4] = {eu[0], eu[1], eu[2], eu[3]};
-                float *peo[4] = {eo[0], eo[1], eo[2], eo[3]};
+                alignas(32) float eg[8][MOE_INTER], eu[8][MOE_INTER], em[8][MOE_INTER], eo[8][D_MODEL];
+                float *peg[8] = {eg[0], eg[1], eg[2], eg[3], eg[4], eg[5], eg[6], eg[7]};
+                float *peu[8] = {eu[0], eu[1], eu[2], eu[3], eu[4], eu[5], eu[6], eu[7]};
+                float *peo[8] = {eo[0], eo[1], eo[2], eo[3], eo[4], eo[5], eo[6], eo[7]};
                 #pragma omp for schedule(static)
-                for (int b0 = 0; b0 < B; b0 += 4) {
-                    const int nb = std::min(4, B - b0);
+                for (int b0 = 0; b0 < B; b0 += 8) {
+                    const int nb = std::min(8, B - b0);
                     gemm_a2_8l_tile256_batch_raw(L.c_sh_g, MOE_INTER, D_MODEL, &all_act_2048[static_cast<std::size_t>(b0)], nb, peg, 1);
                     gemm_a2_8l_tile256_batch_raw(L.c_sh_u, MOE_INTER, D_MODEL, &all_act_2048[static_cast<std::size_t>(b0)], nb, peu, 1);
                     for (int j = 0; j < nb; ++j) {
@@ -2976,124 +3529,185 @@ struct Qwen4MoeRuntime {
                     gemm_a2_8l_tile256_batch_raw(L.c_sh_d, D_MODEL, MOE_INTER, loc_512, nb, peo, 1);
                     for (int j = 0; j < nb; ++j) {
                         const float sg = SH_GATE[static_cast<std::size_t>(b0 + j)];
-                        float *dst = MOE_ACC.data() + static_cast<std::size_t>(b0 + j) * D_MODEL;
+                        float *dst = MOE_TERMS.data()
+                                   + (static_cast<std::size_t>(b0 + j) * (TOP_K + 1)) * D_MODEL;
                         for (int i = 0; i < D_MODEL; ++i) dst[i] = sg * eo[j][i];
                     }
                 }
             }
 
-            // Hot grouped experts: each expert read ONCE per 64 tokens (processed in B=4 sub-batches, thread-local accum)!
-            const int nt = std::min(std::max(num_threads, 1), 4);
-            std::vector<float> thr_moe(static_cast<std::size_t>(nt) * static_cast<std::size_t>(B) * D_MODEL, 0.0f);
+            // Hot grouped experts: flatten (expert, <=8-token group) into fine-grained jobs for
+            // dynamic load balancing across threads (popular experts can span many groups).
+            const int nt = std::clamp(num_threads, 1, MAX_THREADS);
             const int n_hot_e = static_cast<int>(hot_eids.size());
-            #pragma omp parallel num_threads(nt) if (nt > 1 && n_hot_e >= 2)
+            auto &hot_jobs = hot_jobs_scratch;
+            hot_jobs.clear();
+            for (int hi = 0; hi < n_hot_e; ++hi) {
+                const int eid = hot_eids[static_cast<std::size_t>(hi)];
+                const int gsz = static_cast<int>(exp_groups[static_cast<std::size_t>(eid)].size());
+                for (int g0 = 0; g0 < gsz; g0 += 8) {
+                    hot_jobs.push_back({hi, g0, std::min(8, gsz - g0)});
+                }
+            }
+            const int n_hot_jobs = static_cast<int>(hot_jobs.size());
+            #pragma omp parallel num_threads(nt) if (nt > 1 && n_hot_jobs >= 2)
             {
                 const int tid = omp_get_thread_num();
-                float *my_acc = thr_moe.data() + static_cast<std::size_t>(tid) * static_cast<std::size_t>(B) * D_MODEL;
                 A24LTile256Activation *loc_512 = thread_bact_512[tid];
-                alignas(32) float eg[4][MOE_INTER], eu[4][MOE_INTER], em[4][MOE_INTER], eo[4][D_MODEL];
-                float *peg[4] = {eg[0], eg[1], eg[2], eg[3]};
-                float *peu[4] = {eu[0], eu[1], eu[2], eu[3]};
-                float *peo[4] = {eo[0], eo[1], eo[2], eo[3]};
+                alignas(32) float eg[8][MOE_INTER], eu[8][MOE_INTER], em[8][MOE_INTER], eo[8][D_MODEL];
+                float *peg[8] = {eg[0], eg[1], eg[2], eg[3], eg[4], eg[5], eg[6], eg[7]};
+                float *peu[8] = {eu[0], eu[1], eu[2], eu[3], eu[4], eu[5], eu[6], eu[7]};
+                float *peo[8] = {eo[0], eo[1], eo[2], eo[3], eo[4], eo[5], eo[6], eo[7]};
                 #pragma omp for schedule(dynamic, 1)
-                for (int hi = 0; hi < n_hot_e; ++hi) {
-                    const int eid = hot_eids[static_cast<std::size_t>(hi)];
+                for (int ji = 0; ji < n_hot_jobs; ++ji) {
+                    const PrefJob &job = hot_jobs[static_cast<std::size_t>(ji)];
+                    const int eid = hot_eids[static_cast<std::size_t>(job.ei)];
                     const int slot = L.exp_to_slot[static_cast<std::size_t>(eid)];
                     const uint8_t *ep = hot_exp_ram[static_cast<std::size_t>(l)].data() + static_cast<std::size_t>(slot) * layer_eb;
                     const auto &grp = exp_groups[static_cast<std::size_t>(eid)];
-                    const int gsz = static_cast<int>(grp.size());
-                    for (int g0 = 0; g0 < gsz; g0 += 4) {
-                        const int nb_g = std::min(4, gsz - g0);
-                        const A24LTile256Activation *sub_in[4];
-                        for (int j = 0; j < nb_g; ++j) sub_in[j] = &all_act_2048[static_cast<std::size_t>(grp[static_cast<std::size_t>(g0 + j)].b)];
-                        if (is_a28_layer) {
-                            gemm_a2_8l_tile256_batch_ptrs(ep, MOE_INTER, D_MODEL, sub_in, nb_g, peg, 1);
-                            gemm_a2_8l_tile256_batch_ptrs(ep + Q35_EXPERT_A2_8L_GATE_BYTES, MOE_INTER, D_MODEL, sub_in, nb_g, peu, 1);
-                        } else {
-                            gemm_a2_4l_tile256_batch_ptrs(ep, MOE_INTER, D_MODEL, sub_in, nb_g, peg, 1);
-                            gemm_a2_4l_tile256_batch_ptrs(ep + Q35_EXPERT_H25_GATE_BYTES, MOE_INTER, D_MODEL, sub_in, nb_g, peu, 1);
-                        }
-                        for (int j = 0; j < nb_g; ++j) {
-                            for (int i = 0; i < MOE_INTER; ++i) em[j][i] = q4_silu(eg[j][i]) * eu[j][i];
-                            if (probe_teal) record_teal_probe(em[j], MOE_INTER);
-                            prepare_a2_4l_tile256_act(em[j], MOE_INTER, true, q4_layer_seed(l, 4), loc_512[j], sq->inv_s_exp_dn);
-                        }
-                        gemm_a2_8l_tile256_batch_raw(ep + dn_off, D_MODEL, MOE_INTER, loc_512, nb_g, peo, 1);
-                        for (int j = 0; j < nb_g; ++j) {
-                            const int b = grp[static_cast<std::size_t>(g0 + j)].b;
-                            const float w = grp[static_cast<std::size_t>(g0 + j)].w;
-                            float *dst = my_acc + static_cast<std::size_t>(b) * D_MODEL;
-                            for (int i = 0; i < D_MODEL; ++i) dst[i] += w * eo[j][i];
-                        }
+                    const int g0 = job.g0, nb_g = job.nb;
+                    const A24LTile256Activation *sub_in[8];
+                    for (int j = 0; j < nb_g; ++j) sub_in[j] = &all_act_2048[static_cast<std::size_t>(grp[static_cast<std::size_t>(g0 + j)].b)];
+                    if (is_a28_layer) {
+                        gemm_a2_8l_tile256_batch_ptrs(ep, MOE_INTER, D_MODEL, sub_in, nb_g, peg, 1);
+                        gemm_a2_8l_tile256_batch_ptrs(ep + Q35_EXPERT_A2_8L_GATE_BYTES, MOE_INTER, D_MODEL, sub_in, nb_g, peu, 1);
+                    } else {
+                        gemm_a2_4l_tile256_batch_ptrs(ep, MOE_INTER, D_MODEL, sub_in, nb_g, peg, 1);
+                        gemm_a2_4l_tile256_batch_ptrs(ep + Q35_EXPERT_H25_GATE_BYTES, MOE_INTER, D_MODEL, sub_in, nb_g, peu, 1);
+                    }
+                    for (int j = 0; j < nb_g; ++j) {
+                        for (int i = 0; i < MOE_INTER; ++i) em[j][i] = q4_silu(eg[j][i]) * eu[j][i];
+                        if (probe_teal) record_teal_probe(em[j], MOE_INTER);
+                        prepare_a2_4l_tile256_act(em[j], MOE_INTER, true, q4_layer_seed(l, 4), loc_512[j], sq->inv_s_exp_dn);
+                    }
+                    gemm_a2_8l_tile256_batch_raw(ep + dn_off, D_MODEL, MOE_INTER, loc_512, nb_g, peo, 1);
+                    for (int j = 0; j < nb_g; ++j) {
+                        const auto &gu = grp[static_cast<std::size_t>(g0 + j)];
+                        const int b = gu.b, k = gu.k;
+                        const float w = gu.w;
+                        float *dst = MOE_TERMS.data()
+                                   + (static_cast<std::size_t>(b) * (TOP_K + 1) + static_cast<std::size_t>(k + 1)) * D_MODEL;
+                        for (int i = 0; i < D_MODEL; ++i) dst[i] = w * eo[j][i];
                     }
                 }
             }
-            for (int t = 0; t < nt; ++t) {
-                const float *src = thr_moe.data() + static_cast<std::size_t>(t) * static_cast<std::size_t>(B) * D_MODEL;
-                for (std::size_t i = 0; i < static_cast<std::size_t>(B) * D_MODEL; ++i) MOE_ACC[i] += src[i];
-            }
-
             // Drain cold expert waves of 16 via io_uring + promote hottest
             double io_this = 0.0;
-            for (int c_off = 0; c_off < n_cold_tot; c_off += 16) {
-                const int cw = std::min(16, n_cold_tot - c_off);
+            for (int c_off = 0; c_off < n_cold_tot; c_off += COLD_WAVE) {
+                const int cw = std::min(COLD_WAVE, n_cold_tot - c_off);
                 if (c_off > 0) {
-                    std::vector<IoReadReq> reqs(static_cast<std::size_t>(cw));
+                    auto &reqs = reqs_scratch;
+                    reqs.resize(static_cast<std::size_t>(cw));
                     for (int ci = 0; ci < cw; ++ci) {
-                        const int rnk = L.exp_to_rank[static_cast<std::size_t>(cold_eids[static_cast<std::size_t>(c_off + ci)])];
-                        reqs[static_cast<std::size_t>(ci)] = {cache.expert_file_offset(l, rnk), cold_rx_bufs[static_cast<std::size_t>(ci)].data(), layer_eb};
+                        const int gci = c_off + ci;
+                        const int rnk = L.exp_to_rank[static_cast<std::size_t>(cold_eids[static_cast<std::size_t>(gci)])];
+                        const int slot = cold_slot[static_cast<std::size_t>(gci)];
+                        uint8_t *dst = (slot >= 0)
+                            ? (const_cast<uint8_t *>(hot_base) + static_cast<std::size_t>(slot) * layer_eb)
+                            : cold_rx_bufs[static_cast<std::size_t>(ci)].data();
+                        reqs[static_cast<std::size_t>(ci)] = {cache.expert_file_offset(l, rnk), dst, layer_eb};
                     }
                     cold_io->submit_batch(reqs);
                 }
-                const double tw0 = now_ms();
-                cold_io->wait_batch();
-                io_this += (now_ms() - tw0);
+                // Stream cold-expert compute as io_uring reads complete: process completed
+                // experts in small batches while the remaining O_DIRECT reads stay in flight.
+                auto &cold_jobs = cold_jobs_scratch;
+                auto &cold_done = cold_done_scratch;
+                constexpr int COLD_STREAM_BATCH = 4;
+                int cold_processed = 0;
+                while (cold_processed < cw) {
+                    const int want = std::min(COLD_STREAM_BATCH, cw - cold_processed);
+                    const double tw0 = now_ms();
+                    cold_io->wait_some_batch(static_cast<std::size_t>(want), cold_done);
+                    io_this += (now_ms() - tw0);
+                    if (cold_done.empty()) break;
 
-                A24LTile256Activation *loc_512 = thread_bact_512[0];
-                alignas(32) float eg[4][MOE_INTER], eu[4][MOE_INTER], em[4][MOE_INTER], eo[4][D_MODEL];
-                float *peg[4] = {eg[0], eg[1], eg[2], eg[3]};
-                float *peu[4] = {eu[0], eu[1], eu[2], eu[3]};
-                float *peo[4] = {eo[0], eo[1], eo[2], eo[3]};
-                for (int ci = 0; ci < cw; ++ci) {
-                    const int eid = cold_eids[static_cast<std::size_t>(c_off + ci)];
-                    const uint8_t *ep = cold_rx_bufs[static_cast<std::size_t>(ci)].data();
-                    const auto &grp = exp_groups[static_cast<std::size_t>(eid)];
-                    const int gsz = static_cast<int>(grp.size());
-                    for (int g0 = 0; g0 < gsz; g0 += 4) {
-                        const int nb_g = std::min(4, gsz - g0);
-                        const A24LTile256Activation *sub_in[4];
-                        for (int j = 0; j < nb_g; ++j) sub_in[j] = &all_act_2048[static_cast<std::size_t>(grp[static_cast<std::size_t>(g0 + j)].b)];
-                        if (is_a28_layer) {
-                            gemm_a2_8l_tile256_batch_ptrs(ep, MOE_INTER, D_MODEL, sub_in, nb_g, peg, num_threads);
-                            gemm_a2_8l_tile256_batch_ptrs(ep + Q35_EXPERT_A2_8L_GATE_BYTES, MOE_INTER, D_MODEL, sub_in, nb_g, peu, num_threads);
-                        } else {
-                            gemm_a2_4l_tile256_batch_ptrs(ep, MOE_INTER, D_MODEL, sub_in, nb_g, peg, num_threads);
-                            gemm_a2_4l_tile256_batch_ptrs(ep + Q35_EXPERT_H25_GATE_BYTES, MOE_INTER, D_MODEL, sub_in, nb_g, peu, num_threads);
-                        }
-                        for (int j = 0; j < nb_g; ++j) {
-                            for (int i = 0; i < MOE_INTER; ++i) em[j][i] = q4_silu(eg[j][i]) * eu[j][i];
-                            if (probe_teal) record_teal_probe(em[j], MOE_INTER);
-                            prepare_a2_4l_tile256_act(em[j], MOE_INTER, true, q4_layer_seed(l, 4), loc_512[j], sq->inv_s_exp_dn);
-                        }
-                        gemm_a2_8l_tile256_batch_raw(ep + dn_off, D_MODEL, MOE_INTER, loc_512, nb_g, peo, num_threads);
-                        for (int j = 0; j < nb_g; ++j) {
-                            const int b = grp[static_cast<std::size_t>(g0 + j)].b;
-                            const float w = grp[static_cast<std::size_t>(g0 + j)].w;
-                            float *dst = MOE_ACC.data() + static_cast<std::size_t>(b) * D_MODEL;
-                            for (int i = 0; i < D_MODEL; ++i) dst[i] += w * eo[j][i];
+                    // Flatten just-completed cold experts into fine-grained jobs, one per <=8-token group.
+                    cold_jobs.clear();
+                    for (int ci : cold_done) {
+                        const int eid = cold_eids[static_cast<std::size_t>(c_off + ci)];
+                        const int gsz = static_cast<int>(exp_groups[static_cast<std::size_t>(eid)].size());
+                        for (int g0 = 0; g0 < gsz; g0 += 8) {
+                            cold_jobs.push_back({ci, g0, std::min(8, gsz - g0)});
                         }
                     }
-                    if (gsz >= 2) promote_expert_2q_lru(L, l, eid, ep);
+                    cold_processed += static_cast<int>(cold_done.size());
+                    const int n_cold_jobs = static_cast<int>(cold_jobs.size());
+                    #pragma omp parallel num_threads(nt) if (nt > 1 && n_cold_jobs >= 2)
+                    {
+                        const int tid = omp_get_thread_num();
+                        A24LTile256Activation *loc_512 = thread_bact_512[tid];
+                        alignas(32) float eg[8][MOE_INTER], eu[8][MOE_INTER], em[8][MOE_INTER], eo[8][D_MODEL];
+                        float *peg[8] = {eg[0], eg[1], eg[2], eg[3], eg[4], eg[5], eg[6], eg[7]};
+                        float *peu[8] = {eu[0], eu[1], eu[2], eu[3], eu[4], eu[5], eu[6], eu[7]};
+                        float *peo[8] = {eo[0], eo[1], eo[2], eo[3], eo[4], eo[5], eo[6], eo[7]};
+                        #pragma omp for schedule(dynamic, 1)
+                        for (int ji = 0; ji < n_cold_jobs; ++ji) {
+                            const PrefJob &job = cold_jobs[static_cast<std::size_t>(ji)];
+                            const int ci = job.ei;
+                            const int eid = cold_eids[static_cast<std::size_t>(c_off + ci)];
+                            const int slot = cold_slot[static_cast<std::size_t>(c_off + ci)];
+                            const uint8_t *ep = (slot >= 0)
+                                ? (hot_base + static_cast<std::size_t>(slot) * layer_eb)
+                                : cold_rx_bufs[static_cast<std::size_t>(ci)].data();
+                            const auto &grp = exp_groups[static_cast<std::size_t>(eid)];
+                            const int g0 = job.g0, nb_g = job.nb;
+                            const A24LTile256Activation *sub_in[8];
+                            for (int j = 0; j < nb_g; ++j) sub_in[j] = &all_act_2048[static_cast<std::size_t>(grp[static_cast<std::size_t>(g0 + j)].b)];
+                            if (is_a28_layer) {
+                                gemm_a2_8l_tile256_batch_ptrs(ep, MOE_INTER, D_MODEL, sub_in, nb_g, peg, 1);
+                                gemm_a2_8l_tile256_batch_ptrs(ep + Q35_EXPERT_A2_8L_GATE_BYTES, MOE_INTER, D_MODEL, sub_in, nb_g, peu, 1);
+                            } else {
+                                gemm_a2_4l_tile256_batch_ptrs(ep, MOE_INTER, D_MODEL, sub_in, nb_g, peg, 1);
+                                gemm_a2_4l_tile256_batch_ptrs(ep + Q35_EXPERT_H25_GATE_BYTES, MOE_INTER, D_MODEL, sub_in, nb_g, peu, 1);
+                            }
+                            for (int j = 0; j < nb_g; ++j) {
+                                for (int i = 0; i < MOE_INTER; ++i) em[j][i] = q4_silu(eg[j][i]) * eu[j][i];
+                                if (probe_teal) record_teal_probe(em[j], MOE_INTER);
+                                prepare_a2_4l_tile256_act(em[j], MOE_INTER, true, q4_layer_seed(l, 4), loc_512[j], sq->inv_s_exp_dn);
+                            }
+                            gemm_a2_8l_tile256_batch_raw(ep + dn_off, D_MODEL, MOE_INTER, loc_512, nb_g, peo, 1);
+                            for (int j = 0; j < nb_g; ++j) {
+                                const auto &gu = grp[static_cast<std::size_t>(g0 + j)];
+                                const int b = gu.b, k = gu.k;
+                                const float w = gu.w;
+                                float *dst = MOE_TERMS.data()
+                                           + (static_cast<std::size_t>(b) * (TOP_K + 1) + static_cast<std::size_t>(k + 1)) * D_MODEL;
+                                for (int i = 0; i < D_MODEL; ++i) dst[i] = w * eo[j][i];
+                            }
+                        }
+                    }
+                }
+                // Fallback promotions only for experts that could not claim a direct hot slot.
+                if (!direct_all) {
+                    for (int ci = 0; ci < cw; ++ci) {
+                        const int eid = cold_eids[static_cast<std::size_t>(c_off + ci)];
+                        const int slot = cold_slot[static_cast<std::size_t>(c_off + ci)];
+                        const auto &grp = exp_groups[static_cast<std::size_t>(eid)];
+                        if (slot < 0 && grp.size() >= 2) {
+                            promote_expert_2q_lru(L, l, eid, cold_rx_bufs[static_cast<std::size_t>(ci)].data());
+                        }
+                    }
                 }
             }
             st.io_wait_ms += io_this;
             st.moe_cpu_ms += (now_ms() - tm0) - io_this;
+            if (pipe) moe_pipe_lock.unlock();
 
-            // Post-FFN HC Combine
+            // Post-FFN HC Combine fused with the exact ordered slot-sum reduction.
+            // Runs after unlock and parallelizes the Top-8 term reduction across B tokens.
             const double th2 = now_ms();
+            #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1 && B > 1)
             for (int b = 0; b < B; ++b) {
+                alignas(32) float acc[D_MODEL];
+                const float *base = MOE_TERMS.data() + static_cast<std::size_t>(b) * (TOP_K + 1) * D_MODEL;
+                std::memcpy(acc, base, D_MODEL * sizeof(float));
+                for (int slot = 1; slot <= TOP_K; ++slot) {
+                    const float *term = base + static_cast<std::size_t>(slot) * D_MODEL;
+                    for (int i = 0; i < D_MODEL; ++i) acc[i] += term[i];
+                }
                 qwen4_hc_combine(out_h_chunk.data() + static_cast<std::size_t>(b) * HC_DIM,
-                                 MOE_ACC.data() + static_cast<std::size_t>(b) * D_MODEL,
+                                 acc,
                                  FFN_INJ.data() + static_cast<std::size_t>(b) * HC_MULT, D_MODEL, HC_MULT);
             }
             st.hc_ms += (now_ms() - th2);
@@ -3119,12 +3733,19 @@ struct Qwen4MoeRuntime {
                     }
                 }
             }
+            if (pipe && pipe_slot == 0) {
+                std::lock_guard<std::mutex> lk(pipe->cv_mu);
+                pipe->done_layers_a = l + 1;
+                pipe->cv.notify_all();
+            }
         }
 
         // Save last trunk residual & compute final logits if requested
         const float *h_last = out_h_chunk.data() + static_cast<std::size_t>(B - 1) * HC_DIM;
-        std::memcpy(last_trunk_h.data(), h_last, HC_DIM * sizeof(float));
-        has_last_trunk_h = true;
+        if (!pipe || pipe_slot == 1) {
+            std::memcpy(last_trunk_h.data(), h_last, HC_DIM * sizeof(float));
+            has_last_trunk_h = true;
+        }
 
         if (compute_last_logit) {
             const double tlm0 = now_ms();
@@ -3275,12 +3896,74 @@ struct Qwen4MoeRuntime {
         while (off < n_toks) {
             const int rem = n_toks - off;
             // Use Zero-Copy iGPU Vulkan B=128 (or 64..256) for >= 48 tokens (keeps short chat turns on fast CPU B=4!)
-            if (mode == Qwen4RunMode::SSD_CACHE && use_exact_q8_hc && igpu_prefill.ready && rem >= 48) {
+            if (mode == Qwen4RunMode::SSD_CACHE && use_exact_q8_hc && igpu_prefill.ready && rem >= igpu_min_prefill_batch()) {
                 const int ch = std::min(prefill_max_b, rem);
                 const bool is_last = (off + ch >= n_toks);
                 const bool want_df = (dflash2.loaded && (off + ch > df_prime_start));
-                auto s = forward_prefill_igpu_chunk(toks + off, ch, start_pos + off, compute_last_logit && is_last,
-                                                    igpu_h_chunk, want_df ? &igpu_df_aux : nullptr);
+                Qwen4StepStats s;
+                const bool pipe_ok = (std::getenv("N100_NO_PIPE") == nullptr) &&
+                                     !prefill_prof.enabled && active_ingest_builder == nullptr &&
+                                     !want_df && ch >= 64;
+                if (pipe_ok) {
+                    if (static_cast<int>(token_history.size()) < start_pos + off + ch) {
+                        token_history.resize(static_cast<std::size_t>(start_pos + off + ch), 0);
+                    }
+                    const int ba = ch / 2, bb = ch - ba;
+                    Qwen4PrefillPipeline pipe;
+                    std::vector<float> hA, hB;
+                    Qwen4StepStats sA{}, sB{};
+                    std::exception_ptr eA = nullptr, eB = nullptr;
+                    auto work = [&](int slot, const int32_t *tk, int nb, int pos, bool last,
+                                    std::vector<float> &h, Qwen4StepStats &st, std::exception_ptr &e) {
+                        try {
+                            st = forward_prefill_igpu_chunk(tk, nb, pos, last, h, nullptr, &pipe, slot);
+                        } catch (...) {
+                            e = std::current_exception();
+                            std::lock_guard<std::mutex> lk(pipe.cv_mu);
+                            if (!pipe.error) pipe.error = e;
+                            pipe.cv.notify_all();
+                        }
+                    };
+                    std::thread ta(work, 0, toks + off, ba, start_pos + off, false,
+                                   std::ref(hA), std::ref(sA), std::ref(eA));
+                    std::thread tb(work, 1, toks + off + ba, bb, start_pos + off + ba,
+                                   compute_last_logit && is_last,
+                                   std::ref(hB), std::ref(sB), std::ref(eB));
+                    ta.join();
+                    tb.join();
+                    if (eA) std::rethrow_exception(eA);
+                    if (eB) std::rethrow_exception(eB);
+                    igpu_h_chunk.resize(static_cast<std::size_t>(ch) * HC_DIM);
+                    if (ba > 0) std::memcpy(igpu_h_chunk.data(), hA.data(),
+                                            static_cast<std::size_t>(ba) * HC_DIM * sizeof(float));
+                    if (bb > 0) std::memcpy(igpu_h_chunk.data() + static_cast<std::size_t>(ba) * HC_DIM, hB.data(),
+                                            static_cast<std::size_t>(bb) * HC_DIM * sizeof(float));
+                    s.total_ms = sA.total_ms + sB.total_ms;
+                    s.dense_ms = sA.dense_ms + sB.dense_ms;
+                    s.dense_prep_ms = sA.dense_prep_ms + sB.dense_prep_ms;
+                    s.dense_gemm_ms = sA.dense_gemm_ms + sB.dense_gemm_ms;
+                    s.dense_dn_conv_ms = sA.dense_dn_conv_ms + sB.dense_dn_conv_ms;
+                    s.dense_dn_rec_ms = sA.dense_dn_rec_ms + sB.dense_dn_rec_ms;
+                    s.dense_qsa_ms = sA.dense_qsa_ms + sB.dense_qsa_ms;
+                    s.hc_ms = sA.hc_ms + sB.hc_ms;
+                    s.ple_ms = sA.ple_ms + sB.ple_ms;
+                    s.moe_cpu_ms = sA.moe_cpu_ms + sB.moe_cpu_ms;
+                    s.io_wait_ms = sA.io_wait_ms + sB.io_wait_ms;
+                    s.lm_head_ms = sA.lm_head_ms + sB.lm_head_ms;
+                    s.hot_expert_hits = sA.hot_expert_hits + sB.hot_expert_hits;
+                    s.cold_expert_reads = sA.cold_expert_reads + sB.cold_expert_reads;
+                    s.active_experts = sA.active_experts + sB.active_experts;
+                    s.user_engram_hits = sA.user_engram_hits + sB.user_engram_hits;
+                    s.user_engram_tries = sA.user_engram_tries + sB.user_engram_tries;
+                    s.user_engram_io_ms = sA.user_engram_io_ms + sB.user_engram_io_ms;
+                    s.sum_engram_alpha = sA.sum_engram_alpha + sB.sum_engram_alpha;
+                    s.engram_alpha_cnt = sA.engram_alpha_cnt + sB.engram_alpha_cnt;
+                    s.engram_pruned_cold = sA.engram_pruned_cold + sB.engram_pruned_cold;
+                    s.engram_pruned_hot = sA.engram_pruned_hot + sB.engram_pruned_hot;
+                } else {
+                    s = forward_prefill_igpu_chunk(toks + off, ch, start_pos + off, compute_last_logit && is_last,
+                                                   igpu_h_chunk, want_df ? &igpu_df_aux : nullptr);
+                }
                 tot.total_ms += s.total_ms; tot.dense_ms += s.dense_ms; tot.hc_ms += s.hc_ms;
                 tot.ple_ms += s.ple_ms; tot.moe_cpu_ms += s.moe_cpu_ms; tot.io_wait_ms += s.io_wait_ms;
                 tot.lm_head_ms += s.lm_head_ms; tot.hot_expert_hits += s.hot_expert_hits; tot.cold_expert_reads += s.cold_expert_reads;
@@ -3383,7 +4066,7 @@ struct Qwen4MoeRuntime {
             reset_state();
             ingest_skip_prefix = (off == 0) ? 0 : overlap;
 
-            if (mode == Qwen4RunMode::SSD_CACHE && use_exact_q8_hc && igpu_prefill.ready && ch >= 48) {
+            if (mode == Qwen4RunMode::SSD_CACHE && use_exact_q8_hc && igpu_prefill.ready && ch >= igpu_min_prefill_batch()) {
                 forward_prefill_igpu_chunk(doc_tokens.data() + off, ch, 0, false, tmp_h, nullptr);
             } else {
                 int sub = 0;
@@ -3413,7 +4096,7 @@ struct Qwen4MoeRuntime {
     // Writes draft logits for item `n_items - 1` into `out_logits`.
     int32_t mtp_catchup_and_draft_n(
         const float * const *hs, const int32_t *toks, int n_items,
-        int start_pos, float *out_logits, double *mtp_ms_out = nullptr) {
+        int start_pos, float *out_logits, double *mtp_ms_out = nullptr, bool compact_draft = false) {
         assert(n_items >= 1);
         const double t0 = now_ms();
         const std::size_t te_rb = ggml_row_bytes(tok_embd_type, D_MODEL);
@@ -3428,6 +4111,11 @@ struct Qwen4MoeRuntime {
             }
             mtp.forward_batch(hs + off, es, ch, start_pos + off + mtp_pos_offset,
                               is_last ? out_emb : nullptr, num_threads);
+        }
+        if (compact_draft) {
+            const int32_t best = run_lm_head_draft_topk(out_emb, 256);
+            if (mtp_ms_out) *mtp_ms_out += (now_ms() - t0);
+            return best;
         }
         // Wave 9.2 FR-Spec: Draft head uses compact ~36K-48K 1-bit sieve -> Top-256 exact Q8_0 (~3.5x less DDR4 traffic; trunk verifies losslessly!)
         run_lm_head_draft(out_emb, out_logits, 256);

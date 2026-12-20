@@ -23,6 +23,10 @@
 
 using namespace n100;
 
+// Smoke tests rely on assertions for both checks and side effects; keep them active under -DNDEBUG (Release).
+#undef assert
+#define assert(cond) do { if (!(cond)) { std::fprintf(stderr, "SMOKE ASSERT FAILED: %s:%d: %s\n", __FILE__, __LINE__, #cond); std::abort(); } } while (0)
+
 static double read_self_vmrss_mib() {
     std::ifstream f("/proc/self/status");
     std::string line;
@@ -795,6 +799,59 @@ int main() {
 
     std::filesystem::remove(delta_path, ec);
     std::filesystem::remove_all(lib_dir, ec);
+    // 22. O_DIRECT Engram 4 KiB alignment + all 16 heads exact (regression for rx_bufs 64B alignment bug)
+    {
+        const std::string eng_path = "/tmp/engram_mini_smoke_test.gguf";
+        uint64_t data_base = 0;
+        {
+            std::ofstream ef(eng_path, std::ios::binary | std::ios::trunc);
+            assert(static_cast<bool>(ef));
+            auto w32 = [&](uint32_t v) { ef.write(reinterpret_cast<const char *>(&v), 4); };
+            auto w64 = [&](uint64_t v) { ef.write(reinterpret_cast<const char *>(&v), 8); };
+            auto ws  = [&](const std::string &x) { w64(static_cast<uint64_t>(x.size())); ef.write(x.data(), static_cast<std::streamsize>(x.size())); };
+            ef.write("GGUF", 4);
+            w32(3); w64(1); w64(0);
+            ws("per_layer_token_embd.weight");
+            w32(2); w64(128); w64(32);
+            w32(8); w64(0);
+            data_base = (static_cast<uint64_t>(ef.tellp()) + 31ULL) & ~31ULL;
+            std::size_t pos = static_cast<std::size_t>(ef.tellp());
+            while (pos < data_base) { const char z = 0; ef.write(&z, 1); ++pos; }
+            for (int r = 0; r < 32; ++r) {
+                for (int b = 0; b < 4; ++b) {
+                    const uint16_t d16 = gguf_f32_to_f16(0.25f);
+                    ef.write(reinterpret_cast<const char *>(&d16), 2);
+                    for (int k = 0; k < 32; ++k) {
+                        const int8_t q = static_cast<int8_t>(((r * 13 + b * 7 + k * 5) % 31) - 15);
+                        ef.write(reinterpret_cast<const char *>(&q), 1);
+                    }
+                }
+            }
+            while (static_cast<std::size_t>(ef.tellp()) < 32768) { const char z = 0; ef.write(&z, 1); }
+        }
+        Qwen4EngramIoReader er;
+        assert(er.open_from_gguf(eng_path, 16, 128));
+        assert(er.rx_bufs.size() >= 128);
+        for (const auto &b : er.rx_bufs) assert((reinterpret_cast<std::uintptr_t>(b.data()) & 4095ULL) == 0ULL);
+        int32_t rids[16];
+        for (int i = 0; i < 16; ++i) rids[i] = (i * 7 + 3) % 32;
+        alignas(32) float got[16 * 128];
+        er.submit_async_batch(rids, 1);
+        er.wait_and_dequant_batch(got, 1);
+        std::ifstream rf(eng_path, std::ios::binary);
+        const std::size_t rb = ggml_row_bytes(8, 128);
+        std::vector<uint8_t> raw(rb);
+        for (int i = 0; i < 16; ++i) {
+            rf.seekg(static_cast<std::streamoff>(data_base + static_cast<uint64_t>(rids[i]) * rb));
+            rf.read(reinterpret_cast<char *>(raw.data()), static_cast<std::streamsize>(rb));
+            alignas(32) float exp[128];
+            dequant_row_ggml(raw.data(), 8, exp, 128);
+            for (int d = 0; d < 128; ++d) assert(std::fabs(got[i * 128 + d] - exp[d]) < 1e-4f);
+        }
+        std::error_code rec;
+        std::filesystem::remove(eng_path, rec);
+        std::printf("[22/22] O_DIRECT Engram 4 KiB alignment + 16/16 heads exact OK\n");
+    }
     std::printf("ALL SMOKE TESTS PASSED!\n");
     return 0;
 }
