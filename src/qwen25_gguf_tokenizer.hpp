@@ -384,7 +384,10 @@ public:
     // Byte-level BPE encode supporting special tags (<|im_start|>, <|im_end|>, <think>, </think>) + exact merge ranks
     std::vector<int32_t> encode(const std::string &text) const {
         std::vector<int32_t> ids;
-        static const char *SPECIALS[5] = {"<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>"};
+        static const char *SPECIALS[9] = {
+            "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>",
+            "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"
+        };
         std::size_t pos = 0;
         while (pos < text.size()) {
             // Check for special token match at pos

@@ -1,10 +1,14 @@
+#include <dirent.h>
 #include "cli_line_editor.hpp"
 #include "cli_tui_renderer.hpp"
 #include "qwen4_cross_session_sam.hpp"
 #include "qwen4_hot_profile.hpp"
+#include <sched.h>
+#include <fstream>
 #include "qwen4_moe_runtime.hpp"
 #include "qwen4_sam_seed.hpp"
 #include "qwen4_session_state.hpp"
+#include "qwen4_prompt_cache.hpp"
 #include "user_engram_context.hpp"
 #include "user_engram_doc_extract.hpp"
 #include "user_engram_ingest_v2.hpp"
@@ -110,6 +114,42 @@ static std::string unescape_msg_line(const std::string &s) {
     return out;
 }
 
+static std::string decode_base64(const std::string &in) {
+    static const int8_t T[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    std::string out;
+    out.reserve((in.size() * 3) / 4);
+    int val = 0, bits = -8;
+    for (unsigned char c : in) {
+        if (c == '=') break;
+        const int d = T[c];
+        if (d < 0) continue;
+        val = (val << 6) + d;
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back(static_cast<char>((val >> bits) & 0xFF));
+            bits -= 8;
+        }
+    }
+    return out;
+}
+
 static double read_vmrss_mib() {
     std::ifstream f("/proc/self/status");
     std::string line;
@@ -189,9 +229,23 @@ static int32_t sample_token(
     float repeat_penalty, float presence_penalty, const std::vector<int32_t> &recent_toks, std::mt19937 &rng) {
     const bool use_pen = !recent_toks.empty() && (repeat_penalty > 1.0001f || presence_penalty > 1e-4f);
     if (temp <= 1e-4f && !use_pen) {
-        int32_t best = 0; float bv = logits[0];
-        for (int i = 1; i < V; ++i) { if (logits[i] > bv) { bv = logits[i]; best = i; } }
-        return best;
+        // Vectorized argmax (bit-identical to strict first-max scan, including tie order).
+        __m256 vmax = _mm256_set1_ps(logits[0]);
+        int i = 0;
+        for (; i + 8 <= V; i += 8) vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(logits + i));
+        __m128 m = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+        m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+        float bv = _mm_cvtss_f32(m);
+        for (int j = i; j < V; ++j) if (logits[j] > bv) bv = logits[j];
+        const __m256 vbv = _mm256_set1_ps(bv);
+        i = 0;
+        for (; i + 8 <= V; i += 8) {
+            const int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(logits + i), vbv, _CMP_EQ_OQ));
+            if (mask) return i + __builtin_ctz(static_cast<unsigned>(mask));
+        }
+        for (; i < V; ++i) if (logits[i] == bv) return i;
+        return 0;
     }
     if (temp <= 1e-4f) {
         std::unordered_set<int32_t> seen;
@@ -219,6 +273,75 @@ static bool load_document_text_file(const std::string &path, std::string &out,
     return extract_document_text(path, out, pdf_layout, err_out);
 }
 
+static cpu_set_t g_allowed_cpus;
+static cpu_set_t g_pinned_cpus;
+static bool g_has_cpu_sets = false;
+
+static void set_all_threads_affinity(const cpu_set_t &mask) {
+    DIR *d = ::opendir("/proc/self/task");
+    if (d) {
+        struct dirent *e = nullptr;
+        while ((e = ::readdir(d)) != nullptr) {
+            if (e->d_name[0] == '.') continue;
+            const int tid = std::atoi(e->d_name);
+            if (tid > 0) (void)::sched_setaffinity(tid, sizeof(mask), &mask);
+        }
+        ::closedir(d);
+    }
+    (void)::sched_setaffinity(0, sizeof(mask), &mask);
+}
+
+struct PrefillSmtScope {
+    bool active = false;
+    explicit PrefillSmtScope(bool enable) {
+        if (enable && g_has_cpu_sets) {
+            set_all_threads_affinity(g_allowed_cpus);
+            active = true;
+        }
+    }
+    ~PrefillSmtScope() {
+        if (active) set_all_threads_affinity(g_pinned_cpus);
+    }
+};
+
+static void pin_one_thread_per_physical_core(int threads) {
+    if (std::getenv("N100_NO_PIN")) return;
+    if (threads <= 1) return;
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (::sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return;
+    g_allowed_cpus = allowed;
+    struct CoreChoice { int pkg, core, cpu; };
+    std::vector<CoreChoice> cores;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &allowed)) continue;
+        std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/";
+        std::ifstream fp(base + "physical_package_id"), fc(base + "core_id");
+        int pkg = -1, core = -1;
+        if (!(fp >> pkg) || !(fc >> core)) return; // topology unavailable: leave affinity untouched
+        bool found = false;
+        for (auto &c : cores) {
+            if (c.pkg == pkg && c.core == core) { found = true; if (cpu < c.cpu) c.cpu = cpu; break; }
+        }
+        if (!found) cores.push_back({pkg, core, cpu});
+    }
+    if (static_cast<int>(cores.size()) < threads) {
+        // Not enough physical cores for requested threads (e.g. SMT 8 threads on 4 cores): keep full mask.
+        return;
+    }
+    std::sort(cores.begin(), cores.end(), [](const CoreChoice &a, const CoreChoice &b) {
+        return a.pkg != b.pkg ? a.pkg < b.pkg : a.core < b.core;
+    });
+    cpu_set_t target;
+    CPU_ZERO(&target);
+    for (int i = 0; i < threads && i < static_cast<int>(cores.size()); ++i) {
+        CPU_SET(cores[static_cast<std::size_t>(i)].cpu, &target);
+    }
+    g_pinned_cpus = target;
+    g_has_cpu_sets = true;
+    (void)::sched_setaffinity(0, sizeof(target), &target);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         std::fprintf(stderr,
@@ -237,8 +360,8 @@ int main(int argc, char **argv) {
             "  --ue-think-budget <N> Tighter <think> budget when UE-ctx is injected (default: 48, 0=use --think-budget)\n"
             "  --mtp / --no-mtp      Enable/disable built-in MTP blk.40 B=2/B=3 lossless speculation (default: ON in cache mode)\n"
             "  --sam-only            Disable MTP blk.40 (~528 MiB saved) but keep SAM-First B=3..6 batch verify (min_suf=2; rec. --hot-experts <= 152)\n"
-            "  --mtp-conf <F>        Confidence gate p_draft >= F for B=2 verify (default: 0.55; 0 disables gate)\n"
-            "  --mtp-k2-conf <F>     Confidence gate p_draft1 >= F to chain K=2 (B=3 verify, default: 0.90; 0/--no-mtp-k2 off)\n"
+            "  --mtp-conf <F>        Confidence gate p_draft >= F for B=2 verify (default: 0.30; 0 disables gate)\n"
+            "  --mtp-k2-conf <F>     Confidence gate p_draft1 >= F to chain K=2 (B=3 verify, default: 0.65; 0/--no-mtp-k2 off)\n"
             "  --mtp-pos-off <N>     RoPE/KV position offset for blk.40 (default: 0)\n"
             "  --no-batch-prefill    Disable B=4/iGPU batched prefill (fallback to B=1 prefill)\n"
             "  --no-igpu             Disable Zero-Copy Intel UHD Xe-LP Vulkan DP4A prefill (use CPU B=4)\n"
@@ -275,11 +398,15 @@ int main(int argc, char **argv) {
             "  --probe-teal          Measure real SiLU(gate)*up channel sparsity & bottom-40%% L2 energy at exit\n"
             "  --profile-dense       Print micro-breakdown of dense_ms (prep/gemm/conv/rec/qsa) per token\n"
             "  --hot-experts <N>     Pinned hot experts/layer (default: 144, auto-capped by [MEM-GUARD])\n"
-            "  --threads <N>         CPU OpenMP threads (default: 3)\n"
+            "  --threads <N>         CPU OpenMP threads (default: 4, range 1..8)\n"
             "  --gen <N>             Max generated tokens (default: 256, or 512 in --chat)\n"
             "  --max-seq <N>         Max context length (default: 2048)\n"
             "  --temp <F>            Sampling temperature (default: 0.00 prompt / 0.60 chat)\n"
-            "  --repeat-penalty <F>  Assistant repetition penalty (default: 1.00 prompt / 1.08 chat)\n",
+            "  --repeat-penalty <F>  Assistant repetition penalty (default: 1.00 prompt / 1.08 chat)\n"
+            "  --prompt-cache-dir <dir>  Persistent system/tools prefix cache dir (env N100_PROMPT_CACHE_DIR)\n"
+            "  --prompt-cache-entries <N> Max prefix states on disk (default: 8, 0=unlimited)\n"
+            "  --prompt-cache-mib <N>    Prefix cache disk budget in MiB (default: 1024, 0=unlimited, -1=off)\n"
+            "  --no-prompt-cache         Disable system/tools prefix cache in --json-chat\n",
             argv[0]);
         return 1;
     }
@@ -315,11 +442,24 @@ int main(int argc, char **argv) {
     float engram_prune_alpha = 0.025f, engram_prune_cold = 0.45f, engram_prune_hot = 0.25f;
     float moe_top_p = 1.00f;
     int moe_min_k = 4, moe_spec_budget = 16;
-    int mtp_pos_off = 0, mtp_cap_exps = 256;
-    float mtp_conf_thresh = 0.55f, mtp_k2_conf = 0.90f;
+    int mtp_pos_off = 0, mtp_cap_exps = 128;
+    float mtp_conf_thresh = 0.30f, mtp_k2_conf = 0.65f;
     bool gen_set = false, temp_set = false, rp_set = false, pres_set = false, think_budget_set = false;
-    int hot_experts = 144, threads = 3, max_gen = 256, max_seq = 2048, think_budget = 0, ue_think_budget = 48;
+    int hot_experts = 144, threads = 4, max_gen = 256, max_seq = 2048, think_budget = 0, ue_think_budget = 48;
     float temp = 0.0f, repeat_penalty = 1.0f, presence_penalty = 0.0f;
+    bool prompt_cache_enabled = true;
+    std::string prompt_cache_dir;
+    {
+        const char *env_dir = std::getenv("N100_PROMPT_CACHE_DIR");
+        if (env_dir && *env_dir) prompt_cache_dir = env_dir;
+        else {
+            const char *home = std::getenv("HOME");
+            prompt_cache_dir = std::string(home && *home ? home : "/tmp") + "/.cache/n100-prompt-cache";
+        }
+    }
+    int prompt_cache_entries = 8, prompt_cache_mib = 1024;
+    if (const char *e = std::getenv("N100_PROMPT_CACHE_ENTRIES")) prompt_cache_entries = std::max(0, std::atoi(e));
+    if (const char *e = std::getenv("N100_PROMPT_CACHE_MIB")) prompt_cache_mib = std::atoi(e);
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -390,7 +530,18 @@ int main(int argc, char **argv) {
         else if (a == "--temp" && i + 1 < argc)           { temp = static_cast<float>(std::atof(argv[++i])); temp_set = true; }
         else if (a == "--repeat-penalty" && i + 1 < argc) { repeat_penalty = static_cast<float>(std::atof(argv[++i])); rp_set = true; }
         else if (a == "--presence-penalty" && i + 1 < argc) { presence_penalty = static_cast<float>(std::atof(argv[++i])); pres_set = true; }
+        else if (a == "--prompt-cache-dir" && i + 1 < argc) prompt_cache_dir = argv[++i];
+        else if (a == "--prompt-cache-entries" && i + 1 < argc) prompt_cache_entries = std::max(0, std::atoi(argv[++i]));
+        else if (a == "--prompt-cache-mib" && i + 1 < argc) prompt_cache_mib = std::atoi(argv[++i]);
+        else if (a == "--no-prompt-cache") prompt_cache_enabled = false;
     }
+    if (threads < 1 || threads > Qwen4MoeRuntime::MAX_THREADS) {
+        const int clamped = std::clamp(threads, 1, Qwen4MoeRuntime::MAX_THREADS);
+        std::fprintf(stderr, "[threads] --threads %d fora do intervalo 1..%d; usando %d.\n",
+                     threads, Qwen4MoeRuntime::MAX_THREADS, clamped);
+        threads = clamped;
+    }
+    pin_one_thread_per_physical_core(threads);
     if (native_mode) { use_mtp = false; use_batch_prefill = false; }
     if (chat_mode) {
         if (!gen_set) max_gen = 768;
@@ -421,7 +572,7 @@ int main(int argc, char **argv) {
         const double per_exp_mib = (6.0 * static_cast<double>(Q35_EXPERT_A2_8L_TOTAL) +
                                     34.0 * static_cast<double>(Q35_EXPERT_H25_TOTAL)) / (1024.0 * 1024.0); // 37.44 MiB
         if (avail_mib > 0.0) {
-            const double budget = avail_mib - 1100.0 - base_mib;
+            const double budget = avail_mib - 800.0 - base_mib;
             const int safe_max = std::max(16, static_cast<int>(budget / per_exp_mib));
             if (hot_experts > safe_max) {
                 std::fprintf(stderr, "[MEM-GUARD] MemAvailable=%.0f MiB -> capping --hot-experts %d -> %d to prevent OOM/swap.\n",
@@ -710,7 +861,7 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "[WARN] Cannot open DFlash2 file: %s\n", dflash2_path.c_str());
         }
     } else if (use_mtp && !native_mode) {
-        mtp_active = rt.enable_mtp(mtp_cap_exps);
+        mtp_active = rt.enable_mtp(mtp_cap_exps, cache_path + ".mtp_q4");
     } else if (use_suffix_spec && !native_mode) {
         sam_only_active = true;
         rt.ensure_batch_verify_buffers(1);
@@ -892,9 +1043,14 @@ int main(int argc, char **argv) {
                     std::fflush(stdout);
                 }
             };
-            rt.prefill_tokens(in_toks.data(), n_in, pos, true,
-                              json_chat ? +prog_json : (show_pref_prog ? ((chat_mode && use_ansi) ? +prog_tui : +prog) : nullptr),
-                              surprise_slice);
+            {
+                // Pipeline prefill runs two chunks x num_threads OpenMP workers; allow SMT
+                // siblings during prefill and restore one-thread-per-physical-core for decode.
+                PrefillSmtScope smt_scope(rt.use_igpu_prefill && use_batch_prefill && !native_mode);
+                rt.prefill_tokens(in_toks.data(), n_in, pos, true,
+                                  json_chat ? +prog_json : (show_pref_prog ? ((chat_mode && use_ansi) ? +prog_tui : +prog) : nullptr),
+                                  surprise_slice);
+            }
             pos += n_in;
         } else if (!prefill_already_done) {
             for (int i = 0; i < n_in; ++i) {
@@ -941,6 +1097,13 @@ int main(int argc, char **argv) {
             if (assistant_history.size() > PENALTY_WINDOW) assistant_history.erase(assistant_history.begin());
 
             if (json_chat) {
+                if (!no_think && in_think) {
+                    if (piece.find("\x3c/think\x3e") != std::string::npos) {
+                        in_think = false;
+                    } else if (piece != "\x3cthink\x3e") {
+                        ++think_tok_cnt;
+                    }
+                }
                 if (!(no_think && (piece == "<think>" || piece == "</think>"))) {
                     std::printf("{\"type\":\"tok\",\"text\":\"%s\"}\n", json_escape(piece).c_str());
                     std::fflush(stdout);
@@ -1005,6 +1168,8 @@ int main(int argc, char **argv) {
         bool forced_close_active = false;
         std::size_t forced_close_idx = 0;
 
+        const bool greedy_compact = rt.draft_compact_available() && temp <= 1e-4f &&
+                                    repeat_penalty <= 1.0001f && presence_penalty <= 1e-4f;
         if (!mtp_active && !dflash2_active && !sam_only_active) {
             while (gen < max_gen && pos < max_seq - 1 && !g_stop_gen) {
                 if (next_tok == im_end_id || next_tok == gguf.eos_id) break;
@@ -1018,7 +1183,9 @@ int main(int argc, char **argv) {
                 ++gen;
                 if (gen >= max_gen || pos >= max_seq - 1) break;
 
+                rt.lm_single_argmax_only = greedy_compact;
                 auto st = rt.forward_token(next_tok, pos++, true);
+                rt.lm_single_argmax_only = false;
                 step_ms_per_tok.push_back(st.total_ms);
                 total_dec_wall_ms += st.total_ms;
                 sum_dense += st.dense_ms; sum_hc += st.hc_ms; sum_ple += st.ple_ms;
@@ -1036,7 +1203,8 @@ int main(int argc, char **argv) {
                         next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
                     }
                 } else {
-                    next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                    next_tok = greedy_compact ? rt.lm_single_argmax
+                                              : sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
                 }
             }
         } else {
@@ -1108,6 +1276,7 @@ int main(int argc, char **argv) {
                 tok_catchup_vec.push_back(tok_id);
             };
 
+            const bool draft_compact = greedy_compact;
             while (gen < max_gen && pos < max_seq - 1 && !g_stop_gen) {
                 if (next_tok == im_end_id || next_tok == gguf.eos_id) break;
                 if (!forced_close_active && eff_think_budget > 0 && in_think &&
@@ -1212,14 +1381,21 @@ int main(int argc, char **argv) {
                     assert(pos_catchup_start + n_tot == pos);
                     std::vector<const float *> mhs(static_cast<std::size_t>(n_tot));
                     for (int i = 0; i < n_tot; ++i) mhs[static_cast<std::size_t>(i)] = h_catchup_vec[static_cast<std::size_t>(i)].data();
-                    rt.mtp_catchup_and_draft_n(mhs.data(), tok_catchup_vec.data(), n_tot, pos_catchup_start,
-                                               rt.batch_logits[Qwen4MoeRuntime::MAX_VB].data(), &this_mtp_ms);
-                    h_catchup_vec.clear();
-                    tok_catchup_vec.clear();
-
+                    int32_t draft_tok1 = 0;
                     float p1_conf = 1.0f, p2_conf = 0.0f;
                     std::vector<std::pair<int32_t, float>> q_dist1;
-                    const int32_t draft_tok1 = draft_sample_and_conf(rt.batch_logits[Qwen4MoeRuntime::MAX_VB].data(), assistant_history, q_dist1, p1_conf);
+                    if (draft_compact) {
+                        rt.mtp_catchup_and_draft_n(mhs.data(), tok_catchup_vec.data(), n_tot, pos_catchup_start,
+                                                   nullptr, &this_mtp_ms, true);
+                        draft_tok1 = rt.draft_topk_best_id;
+                        p1_conf = rt.draft_topk_best_conf;
+                    } else {
+                        rt.mtp_catchup_and_draft_n(mhs.data(), tok_catchup_vec.data(), n_tot, pos_catchup_start,
+                                                   rt.batch_logits[Qwen4MoeRuntime::MAX_VB].data(), &this_mtp_ms);
+                        draft_tok1 = draft_sample_and_conf(rt.batch_logits[Qwen4MoeRuntime::MAX_VB].data(), assistant_history, q_dist1, p1_conf);
+                    }
+                    h_catchup_vec.clear();
+                    tok_catchup_vec.clear();
 
                     // Gate 1: Confidence-Gated MTP d_1
                     if (mtp_conf_thresh <= 0.0f || p1_conf >= mtp_conf_thresh) {
@@ -1232,12 +1408,19 @@ int main(int argc, char **argv) {
                         if (use_mtp_k2 && p1_conf >= mtp_k2_conf &&
                             draft_tok1 != im_end_id && draft_tok1 != gguf.eos_id && max_b_allowed >= 3) {
                             const float *h_chain[1] = {rt.mtp.last_h_out.data()};
-                            rt.mtp_catchup_and_draft_n(h_chain, &draft_tok1, 1, pos, rt.batch_logits[Qwen4MoeRuntime::MAX_VB + 1].data(), &this_mtp_ms);
-                            std::vector<int32_t> rec_d1 = assistant_history;
-                            rec_d1.push_back(draft_tok1);
-                            if (rec_d1.size() > PENALTY_WINDOW) rec_d1.erase(rec_d1.begin());
+                            int32_t draft_tok2 = 0;
                             std::vector<std::pair<int32_t, float>> q_dist2;
-                            const int32_t draft_tok2 = draft_sample_and_conf(rt.batch_logits[Qwen4MoeRuntime::MAX_VB + 1].data(), rec_d1, q_dist2, p2_conf);
+                            if (draft_compact) {
+                                rt.mtp_catchup_and_draft_n(h_chain, &draft_tok1, 1, pos, nullptr, &this_mtp_ms, true);
+                                draft_tok2 = rt.draft_topk_best_id;
+                                p2_conf = rt.draft_topk_best_conf;
+                            } else {
+                                rt.mtp_catchup_and_draft_n(h_chain, &draft_tok1, 1, pos, rt.batch_logits[Qwen4MoeRuntime::MAX_VB + 1].data(), &this_mtp_ms);
+                                std::vector<int32_t> rec_d1 = assistant_history;
+                                rec_d1.push_back(draft_tok1);
+                                if (rec_d1.size() > PENALTY_WINDOW) rec_d1.erase(rec_d1.begin());
+                                draft_tok2 = draft_sample_and_conf(rt.batch_logits[Qwen4MoeRuntime::MAX_VB + 1].data(), rec_d1, q_dist2, p2_conf);
+                            }
                             if (p2_conf >= mtp_conf_thresh) {
                                 vtoks[2] = draft_tok2;
                                 q_dists[1] = std::move(q_dist2);
@@ -1283,7 +1466,9 @@ int main(int argc, char **argv) {
                 // If both MTP and Suffix declined to speculate -> fast B=1 step
                 if (B_verify == 1) {
                     if (mtp_active) mtp_skipped++;
+                    rt.lm_single_argmax_only = greedy_compact;
                     auto st = rt.forward_token(next_tok, pos++, true);
+                    rt.lm_single_argmax_only = false;
                     double c_ms = 0.0;
                     if (dflash2_active) { rt.dflash2_commit_batch_aux(1, pos - 1, &c_ms); sum_df_ms += c_ms; }
                     const double step_wall = this_mtp_ms + c_ms + st.total_ms;
@@ -1293,12 +1478,15 @@ int main(int argc, char **argv) {
                     sum_moe += st.moe_cpu_ms; sum_io += st.io_wait_ms; sum_lm += st.lm_head_ms;
                     tot_hits += st.hot_expert_hits; tot_cold += st.cold_expert_reads;
                     tot_active_exp += st.active_experts; tot_trunk_toks += 1;
-                    next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                    next_tok = greedy_compact ? rt.lm_single_argmax
+                                              : sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
                     continue;
                 }
 
                 // 2) Batched B=2..6 Trunk Verification (1 DDR4 weight read + Wave 9B MoE-Spec for B>=4!)
+                rt.lm_batch_argmax_only = draft_compact;
                 auto st = rt.forward_tokens_batch(vtoks, B_verify, pos, true, true, B_verify - 1);
+                rt.lm_batch_argmax_only = false;
                 const double step_wall = this_mtp_ms + st.total_ms;
                 total_dec_wall_ms += step_wall;
                 sum_dense += st.dense_ms; sum_hc += st.hc_ms; sum_ple += st.ple_ms;
@@ -1323,7 +1511,13 @@ int main(int argc, char **argv) {
                     else if (cand_src[k] == 4) df_tries++;
 
                     int32_t true_tok = 0;
-                    const bool ok = verify_draft_tok(rt.batch_logits[k].data(), vtoks[k + 1], q_dists[k], assistant_history, true_tok);
+                    bool ok = false;
+                    if (draft_compact) {
+                        true_tok = rt.lm_batch_argmax[k];
+                        ok = (true_tok == vtoks[k + 1]);
+                    } else {
+                        ok = verify_draft_tok(rt.batch_logits[k].data(), vtoks[k + 1], q_dists[k], assistant_history, true_tok);
+                    }
                     if (!ok) {
                         rt.rollback_to_snap(k, pos + k + 1);
                         std::memcpy(rt.last_trunk_h.data(), rt.batch_h_nextn[k].data(), Qwen4MoeRuntime::HC_DIM * sizeof(float));
@@ -1380,7 +1574,8 @@ int main(int argc, char **argv) {
 
                 if (n_acc == B_verify - 1 && !hit_budget) {
                     // JACKPOT: ALL B_verify-1 candidates accepted -> sample bonus token from last trunk logits!
-                    next_after = sample_token(rt.batch_logits[B_verify - 1].data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                    if (draft_compact) next_after = rt.lm_batch_argmax[B_verify - 1];
+                    else next_after = sample_token(rt.batch_logits[B_verify - 1].data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
                 }
 
                 pos += (n_acc + 1);
@@ -1420,13 +1615,13 @@ int main(int argc, char **argv) {
         const double best_s = (best_ms > 0.0 ? 1000.0 / best_ms : 0.0);
         const double rss_mib = read_vmrss_mib();
         if (json_chat) {
-            std::printf("{\"type\":\"done\",\"stopped\":%s,\"tok_s\":%.2f,\"best_tok_s\":%.2f,\"gen\":%d,\"prefill_ms\":%.0f,\"prefill_tok_s\":%.1f,"
+            std::printf("{\"type\":\"done\",\"stopped\":%s,\"tok_s\":%.2f,\"best_tok_s\":%.2f,\"gen\":%d,\"prompt_tokens\":%d,\"completion_tokens\":%d,\"prefill_ms\":%.0f,\"prefill_tok_s\":%.1f,"
                         "\"d1_acc\":%d,\"d1_try\":%d,\"d2_acc\":%d,\"d2_try\":%d,\"skip\":%d,\"mtp_ms\":%.1f,"
                         "\"dense_ms\":%.1f,\"hc_ms\":%.1f,\"moe_ms\":%.1f,\"io_ms\":%.1f,\"lm_ms\":%.1f,"
                         "\"hot_hit\":%.1f,\"k_eff\":%.2f,\"ctx\":%d,\"max_seq\":%d,\"rss_mib\":%.0f}\n",
                         g_stop_gen ? "true" : "false",
                         tok_s, best_s,
-                        gen, pref_ms, (pref_ms > 0.0 ? 1000.0 * n_in / pref_ms : 0.0),
+                        gen, n_in, gen, pref_ms, (pref_ms > 0.0 ? 1000.0 * n_in / pref_ms : 0.0),
                         mtp_accepts, mtp_tries, mtp_k2_accepts, mtp_k2_tries, mtp_skipped, sum_mtp * inv_t,
                         sum_dense * inv_t, sum_hc * inv_t, sum_moe * inv_t, sum_io * inv_t, sum_lm * inv_t,
                         hit_pct, k_eff, pos, max_seq, rss_mib);
@@ -1926,7 +2121,8 @@ int main(int argc, char **argv) {
         const std::string key = sys_prefix + "|seq=" + std::to_string(max_seq) +
                                 "|q4hc=" + (use_q4_hc ? "1" : "0") +
                                 "|mtp=" + (rt.mtp.loaded ? "1" : "0") +
-                                "|df2=" + (rt.dflash2.loaded ? "1" : "0");
+                                "|df2=" + (rt.dflash2.loaded ? "1" : "0") +
+                                "|statev=4";
         const std::string spath = resolve_session_state_path("sysprompt_" + fnv1a_64_hex(key));
         std::error_code ec;
         if (std::filesystem::exists(spath, ec)) {
@@ -1969,6 +2165,28 @@ int main(int argc, char **argv) {
         int pos = 0;
         bool first_turn = true;
         bool sys_primed = false;
+        std::unique_ptr<Qwen4PromptCache> prompt_cache;
+        if (prompt_cache_enabled && !native_mode && !prompt_cache_dir.empty() && prompt_cache_mib >= 0) {
+            std::error_code fp_ec;
+            const auto msz = std::filesystem::file_size(model_path, fp_ec);
+            const auto msz_val = fp_ec ? 0ULL : static_cast<unsigned long long>(msz);
+            fp_ec.clear();
+            const auto esz = std::filesystem::file_size(engram_path, fp_ec);
+            const auto esz_val = fp_ec ? 0ULL : static_cast<unsigned long long>(esz);
+            const std::string fpkey = "pcv1|model=" + model_path + "|msz=" + std::to_string(msz_val) +
+                                      "|engram=" + engram_path + "|esz=" + std::to_string(esz_val) +
+                                      "|seq=" + std::to_string(max_seq) +
+                                      "|q4hc=" + (use_q4_hc ? "1" : "0") +
+                                      "|mtp=" + (rt.mtp.loaded ? "1" : "0") +
+                                      "|df2=" + (rt.dflash2.loaded ? "1" : "0") +
+                                      "|mtpoff=" + std::to_string(mtp_pos_off) +
+                                      "|statev=4";
+            prompt_cache = std::make_unique<Qwen4PromptCache>(
+                prompt_cache_dir, fnv1a_64_hex(fpkey), prompt_cache_entries, prompt_cache_mib, true);
+            std::fprintf(stderr, "[PROMPT-CACHE] dir=%s fp=%s entries=%d mib=%d\n",
+                         prompt_cache->dir().c_str(), prompt_cache->fingerprint().c_str(),
+                         prompt_cache_entries, prompt_cache_mib);
+        }
         if (!load_state_arg.empty()) {
             const std::string spath = resolve_session_state_path(load_state_arg);
             std::size_t nbytes = 0;
@@ -2047,7 +2265,7 @@ int main(int argc, char **argv) {
                     if      (k == "no_think") no_think = (v == "1" || v == "true");
                     else if (k == "temp")     temp = static_cast<float>(std::atof(v.c_str()));
                     else if (k == "rp")       repeat_penalty = static_cast<float>(std::atof(v.c_str()));
-                    else if (k == "gen")      max_gen = std::clamp(std::atoi(v.c_str()), 32, 2048);
+                    else if (k == "gen")      max_gen = std::clamp(std::atoi(v.c_str()), 1, std::max(1, max_seq - 1));
                     else if (k == "mtp")      mtp_active = (v == "1" || v == "true") && rt.mtp.loaded;
                     else if (k == "k2")       use_mtp_k2 = (v == "1" || v == "true");
                     else if (k == "conf")     mtp_conf_thresh = static_cast<float>(std::atof(v.c_str()));
@@ -2058,6 +2276,167 @@ int main(int argc, char **argv) {
                 std::printf("{\"type\":\"set_ok\",\"no_think\":%s,\"temp\":%.2f,\"mtp\":%s,\"mtp_k2\":%s}\n",
                             no_think ? "true" : "false", temp, mtp_active ? "true" : "false", use_mtp_k2 ? "true" : "false");
                 std::fflush(stdout);
+                continue;
+            }
+            if (line.rfind("CONT_B64 ", 0) == 0) {
+                std::istringstream ss(line.substr(9));
+                int req_max_tokens = 256;
+                float req_temp = 0.0f;
+                int req_no_think = 1;
+                std::string b64;
+                int req_think_budget = -1;
+                if (!(ss >> req_max_tokens >> req_temp >> req_no_think >> b64)) {
+                    std::printf("{\"type\":\"error\",\"error\":\"bad CONT_B64\"}\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (ss >> req_think_budget) req_think_budget = std::clamp(req_think_budget, 0, 8192);
+                else req_think_budget = -1;
+                const std::string suffix = decode_base64(b64);
+                if (suffix.empty()) {
+                    std::printf("{\"type\":\"error\",\"error\":\"empty continuation\"}\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                const std::vector<int32_t> cont_toks = gguf.encode(suffix);
+                if (pos + static_cast<int>(cont_toks.size()) > std::max(0, max_seq - 1)) {
+                    std::printf("{\"type\":\"error\",\"error\":\"context_length_exceeded: continuation exceeds %d-token context\"}\n",
+                                std::max(0, max_seq - 1));
+                    std::fflush(stdout);
+                    continue;
+                }
+                const int saved_max_gen = max_gen;
+                const float saved_temp = temp;
+                const bool saved_no_think = no_think;
+                const int saved_think_budget = think_budget;
+                max_gen = std::clamp(req_max_tokens, 1, std::max(1, max_seq - 1));
+                temp = req_temp;
+                no_think = (req_no_think != 0);
+                if (req_think_budget >= 0) think_budget = req_think_budget;
+                first_turn = false;
+                sys_primed = true;
+                run_turn(cont_toks, pos, true);
+                max_gen = saved_max_gen;
+                temp = saved_temp;
+                no_think = saved_no_think;
+                think_budget = saved_think_budget;
+                continue;
+            }
+            if (line.rfind("REQ_B64 ", 0) == 0) {
+                std::istringstream ss(line.substr(8));
+                int req_max_tokens = 256;
+                float req_temp = 0.0f;
+                int req_no_think = 1;
+                std::string b64;
+                int req_think_budget = -1;
+                if (!(ss >> req_max_tokens >> req_temp >> req_no_think >> b64)) {
+                    std::printf("{\"type\":\"error\",\"error\":\"bad REQ_B64\"}\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                std::string prompt = decode_base64(b64);
+                if (prompt.empty()) {
+                    std::printf("{\"type\":\"error\",\"error\":\"empty prompt\"}\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (ss >> req_think_budget) req_think_budget = std::clamp(req_think_budget, 0, 8192);
+                else req_think_budget = -1;
+                prompt += "\x3c|im_start|\x3eassistant\n";
+                prompt += (req_no_think != 0) ? "\x3cthink\x3e\x3c/think\x3e" : "\x3cthink\x3e";
+                const std::vector<int32_t> req_toks = gguf.encode(prompt);
+                if (req_toks.size() > static_cast<std::size_t>(std::max(0, max_seq - 1))) {
+                    std::printf("{\"type\":\"error\",\"error\":\"context_length_exceeded: prompt has %zu tokens, limit is %d\"}\n",
+                                req_toks.size(), std::max(0, max_seq - 1));
+                    std::fflush(stdout);
+                    continue;
+                }
+                int cache_boundary = 0;
+                if (prompt_cache && !req_toks.empty()) {
+                    const std::string user_marker = "\x3c|im_start|\x3euser\n";
+                    const std::size_t um = prompt.find(user_marker);
+                    if (um != std::string::npos && um > 0) {
+                        const std::vector<int32_t> prefix_toks = gguf.encode(prompt.substr(0, um));
+                        const bool prefix_match = (prefix_toks.size() < req_toks.size()) &&
+                            std::equal(prefix_toks.begin(), prefix_toks.end(), req_toks.begin());
+                        if (std::getenv("N100_PROMPT_CACHE_DEBUG")) {
+                            std::fprintf(stderr, "[PROMPT-CACHE] DBG um=%zu total_tok=%zu prefix_tok=%zu match=%d\n",
+                                         um, req_toks.size(), prefix_toks.size(), prefix_match ? 1 : 0);
+                        }
+                        if (prefix_toks.size() >= 256 && prefix_toks.size() < req_toks.size() && prefix_match) {
+                            cache_boundary = static_cast<int>(prefix_toks.size());
+                        }
+                    } else if (std::getenv("N100_PROMPT_CACHE_DEBUG")) {
+                        std::fprintf(stderr, "[PROMPT-CACHE] DBG user marker not found (len=%zu)\n", prompt.size());
+                    }
+                }
+                const int saved_max_gen = max_gen;
+                const float saved_temp = temp;
+                const bool saved_no_think = no_think;
+                const int saved_think_budget = think_budget;
+                max_gen = std::clamp(req_max_tokens, 1, std::max(1, max_seq - 1));
+                temp = req_temp;
+                no_think = (req_no_think != 0);
+                if (req_think_budget >= 0) think_budget = req_think_budget;
+                assistant_history.clear();
+                last_answer_text.clear();
+                first_turn = false;
+                sys_primed = true;
+                if (prompt_cache && cache_boundary >= 256) {
+                    rt.reset_state();
+                    const int lcp_with_cache = prompt_cache->longest_common_prefix(req_toks);
+                    const int restore_pos = prompt_cache->load_best_prefix(rt, req_toks);
+                    const int cur_start = restore_pos > 0 ? restore_pos : 0;
+                    if (restore_pos <= 0) rt.reset_state();
+                    std::vector<int> save_positions;
+                    auto add_save_pos = [&](int p) {
+                        if (p >= 64 && p <= cache_boundary && p < static_cast<int>(req_toks.size()) && p > cur_start)
+                            save_positions.push_back(p);
+                    };
+                    add_save_pos(cache_boundary);
+                    if (cache_boundary > 512) add_save_pos(cache_boundary - 512);
+                    if (lcp_with_cache >= 256) add_save_pos(lcp_with_cache);
+                    std::sort(save_positions.begin(), save_positions.end());
+                    save_positions.erase(std::unique(save_positions.begin(), save_positions.end()), save_positions.end());
+                    save_positions.erase(
+                        std::remove_if(save_positions.begin(), save_positions.end(),
+                                       [&](int p) { return prompt_cache->has_prefix(req_toks, p); }),
+                        save_positions.end());
+                    const double tp0 = Qwen4MoeRuntime::now_ms();
+                    int cur = cur_start;
+                    const int total = static_cast<int>(req_toks.size());
+                    for (int sp : save_positions) {
+                        if (sp > cur) {
+                            PrefillSmtScope smt_scope(rt.use_igpu_prefill && use_batch_prefill && !native_mode);
+                            rt.prefill_tokens(req_toks.data() + cur, sp - cur, cur, true, nullptr, nullptr);
+                            cur = sp;
+                        }
+                        prompt_cache->save(rt, sp, req_toks);
+                    }
+                    if (cur < total) {
+                        PrefillSmtScope smt_scope(rt.use_igpu_prefill && use_batch_prefill && !native_mode);
+                        rt.prefill_tokens(req_toks.data() + cur, total - cur, cur, true, nullptr, nullptr);
+                        cur = total;
+                    }
+                    pos = total;
+                    const double pref_ms = Qwen4MoeRuntime::now_ms() - tp0;
+                    if (restore_pos > 0) {
+                        std::fprintf(stderr, "[PROMPT-CACHE] HIT %d/%d tok prefix; prefilled %d tok in %.0f ms\n",
+                                     restore_pos, total, total - restore_pos, pref_ms);
+                    } else {
+                        std::fprintf(stderr, "[PROMPT-CACHE] MISS; prefilled %d tok in %.0f ms (system prefix %d tok)\n",
+                                     total, pref_ms, cache_boundary);
+                    }
+                    run_turn(req_toks, pos, true, nullptr, nullptr, true, pref_ms);
+                } else {
+                    rt.reset_state();
+                    pos = 0;
+                    run_turn(req_toks, pos, true);
+                }
+                max_gen = saved_max_gen;
+                temp = saved_temp;
+                no_think = saved_no_think;
+                think_budget = saved_think_budget;
                 continue;
             }
             std::string user_msg = (line.rfind("MSG ", 0) == 0) ? unescape_msg_line(line.substr(4)) : line;
@@ -2072,7 +2451,14 @@ int main(int argc, char **argv) {
             }
             turn += "<|im_start|>user\n" + user_msg + "<|im_end|>\n<|im_start|>assistant\n";
             turn += no_think ? "<think>\n\n</think>\n\n" : "<think>";
-            run_turn(gguf.encode(turn), pos, true);
+            const std::vector<int32_t> turn_toks = gguf.encode(turn);
+            if (pos + static_cast<int>(turn_toks.size()) > std::max(0, max_seq - 1)) {
+                std::printf("{\"type\":\"error\",\"error\":\"context_length_exceeded: conversation exceeds %d-token context\"}\n",
+                            std::max(0, max_seq - 1));
+                std::fflush(stdout);
+                continue;
+            }
+            run_turn(turn_toks, pos, true);
         }
     } else if (chat_mode) {
         auto print_help = [&]() {
