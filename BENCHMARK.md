@@ -1,5 +1,9 @@
 # Benchmarks & Empirical Findings
 
+> **Scope note:** Sections 1–3 below are the original upstream N100 measurements, kept for historical
+> reference and attribution. **Section 4** contains the validation and benchmarks for this
+> `dynamic-engram-uhd770` derivative (`Intel UHD 770` / `i7-12700T` deployment).
+
 All numbers below were measured directly on physical hardware:
 
 - **Host:** GMKtec NucBox G3 — Intel N100 (4C/4T Gracemont, AVX2/FMA3/AVX-VNNI/GFNI/F16C, no AVX-512)

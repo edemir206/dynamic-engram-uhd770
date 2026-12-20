@@ -53,7 +53,7 @@ if [[ -n "${AVAIL_GB}" && ${AVAIL_GB} -lt 11 ]]; then
   echo "WARNING: Only ${AVAIL_GB} GB free in ${OUT_DIR}. Building the tiered v2 cache needs ~10 GB." >&2
 fi
 
-echo "Building tiered v2 cache (one-time, ~10 GB output, this takes a few minutes on N100)..."
+echo "Building tiered v2 cache (one-time, ~10 GB output, this can take several minutes)..."
 echo "  Model : ${MODEL_GGUF}"
 echo "  Engram: ${ENGRAM_FILE}"
 echo "  Output: ${CACHE_FILE}"
