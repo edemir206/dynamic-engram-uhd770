@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import json
 import os
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -120,11 +122,83 @@ def anthropic_content_to_text(content: Any) -> str:
     return "\n".join(p for p in parts if p)
 
 
+def _trace_write(record: dict[str, Any]) -> None:
+    path = os.environ.get("N100_API_TRACE_FILE", "")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 class ModelError(RuntimeError):
     def __init__(self, message: str, status: int = 400, code: Optional[str] = None):
         super().__init__(message)
         self.status = status
         self.code = code
+
+
+class ClientDisconnected(Exception):
+    """Raised when an HTTP client disconnects before its inference starts."""
+
+
+class ClientDisconnectWatcher:
+    """Watch an HTTP client socket and signal cancellation when it disconnects."""
+
+    def __init__(
+        self,
+        sock: socket.socket,
+        cancel_event: threading.Event,
+        poll_interval: float = 0.25,
+    ):
+        self.sock = sock
+        self.cancel_event = cancel_event
+        self.poll_interval = poll_interval
+        self.stop_event = threading.Event()
+        self.thread: Optional[threading.Thread] = None
+
+    def __enter__(self) -> "ClientDisconnectWatcher":
+        self.thread = threading.Thread(
+            target=self._run,
+            name="client-disconnect-watcher",
+            daemon=True,
+        )
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.stop_event.set()
+        if self.thread is not None and self.thread is not threading.current_thread():
+            self.thread.join(timeout=1.0)
+        return False
+
+    def _run(self) -> None:
+        while not self.stop_event.wait(self.poll_interval):
+            if self.cancel_event.is_set():
+                return
+            try:
+                readable, _, exceptional = select.select([self.sock], [], [self.sock], 0)
+            except (OSError, ValueError):
+                self._trigger()
+                return
+            if not readable and not exceptional:
+                continue
+            try:
+                data = self.sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                continue
+            except (ConnectionResetError, BrokenPipeError, OSError):
+                self._trigger()
+                return
+            if data == b"":
+                self._trigger()
+                return
+
+    def _trigger(self) -> None:
+        if not self.cancel_event.is_set():
+            self.cancel_event.set()
 
 
 class TurboControlClient:
@@ -478,6 +552,8 @@ class OpenAIAdapter:
         self.system_prompt = args.system_prompt
         self.max_seq = max(2, args.max_seq)
         self.request_lock = threading.Lock()
+        self._owner_lock = threading.Lock()
+        self._generation_owner: Optional[object] = None
         self.turbo_client = TurboControlClient()
         self.active_messages: Optional[list[dict[str, Any]]] = None
         self.active_tools_key = ""
@@ -992,28 +1068,114 @@ class OpenAIAdapter:
         self._write_line(f"CONT_B64 {max_tokens} {temperature:.6f} {nt} {b64} {int(think_budget)}")
         return self._read_until({"done"}, on_token=on_token)
 
+    @contextlib.contextmanager
+    def _inference_slot(
+        self,
+        owner_token: Optional[object],
+        cancel_event: Optional[threading.Event] = None,
+    ):
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ClientDisconnected("client disconnected while waiting for inference slot")
+            if self.request_lock.acquire(timeout=0.2):
+                break
+        with self._owner_lock:
+            self._generation_owner = owner_token
+        try:
+            yield
+        finally:
+            with self._owner_lock:
+                if self._generation_owner is owner_token:
+                    self._generation_owner = None
+            self.request_lock.release()
+
     def chat_completion(
         self,
         body: dict[str, Any],
         on_delta: Optional[Callable[[str, Any], None]],
+        cancel_event: Optional[threading.Event] = None,
     ) -> tuple[str, dict[str, Any], list[str]]:
-        # Acquire the host Turbo Boost lease before waiting on the serialized
-        # inference lock so queued requests also keep Turbo enabled.
-        with self.turbo_client.lease("inference"):
-            return self._chat_completion(body, on_delta)
+        owner_token = object()
+        monitor_stop = threading.Event()
+        monitor: Optional[threading.Thread] = None
+        if cancel_event is not None:
+            def watch_cancel() -> None:
+                while not monitor_stop.is_set():
+                    if cancel_event.wait(0.1):
+                        if monitor_stop.is_set():
+                            return
+                        with self._owner_lock:
+                            is_owner = self._generation_owner is owner_token
+                        if is_owner:
+                            print(
+                                "[openai-server] client disconnected; aborting generation",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            self._abort_generation()
+                        return
+
+            monitor = threading.Thread(
+                target=watch_cancel,
+                name="client-cancel-monitor",
+                daemon=True,
+            )
+            monitor.start()
+        try:
+            # Acquire the host Turbo Boost lease before waiting on the serialized
+            # inference lock so queued requests also keep Turbo enabled.
+            with self.turbo_client.lease("inference"):
+                return self._chat_completion(body, on_delta, cancel_event, owner_token)
+        finally:
+            monitor_stop.set()
+            if monitor is not None:
+                monitor.join(timeout=1.0)
 
     def _chat_completion(
         self,
         body: dict[str, Any],
         on_delta: Optional[Callable[[str, Any], None]],
+        cancel_event: Optional[threading.Event] = None,
+        owner_token: Optional[object] = None,
     ) -> tuple[str, dict[str, Any], list[str]]:
-        with self.request_lock:
+        with self._inference_slot(owner_token, cancel_event):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ClientDisconnected("client disconnected before inference started")
             messages = self._normalize_messages(body.get("messages"))
             tools = self._normalize_tools(body.get("tools"))
             tools_key = self._tools_key(tools)
             req_model = str(body.get("model") or self.model_id)
             no_think, think_budget = self._resolve_thinking(body, req_model)
             effort = self._qwen_effort(no_think, think_budget)
+
+            _trace_write({
+                "event": "request",
+                "ts": time.time(),
+                "model": req_model,
+                "stream": bool(body.get("stream", False)),
+                "max_tokens": int(body.get("max_completion_tokens") or body.get("max_tokens") or self.default_max_tokens),
+                "temperature": body.get("temperature"),
+                "reasoning_effort": body.get("reasoning_effort"),
+                "no_think": no_think,
+                "think_budget": think_budget,
+                "tools": [str(t.get("function", {}).get("name", "")) for t in tools],
+                "messages": [
+                    {
+                        "role": m.get("role"),
+                        "len": len(str(m.get("content", ""))),
+                        "head": str(m.get("content", ""))[:180],
+                        "tool_calls": [
+                            {
+                                "name": tc.get("function", {}).get("name"),
+                                "args": str(tc.get("function", {}).get("arguments", ""))[:500],
+                            }
+                            for tc in (m.get("tool_calls") or [])
+                        ],
+                        "tool_call_id": m.get("tool_call_id"),
+                    }
+                    for m in messages
+                ],
+            })
 
             req_max = body.get("max_completion_tokens")
             if req_max is None:
@@ -1135,6 +1297,7 @@ class OpenAIAdapter:
                     return
                 parsed = parse_tool_call_block(raw)
                 if not parsed:
+                    _trace_write({"event": "tool_parse_failed", "ts": time.time(), "raw": raw[:4000]})
                     emit_content(raw)
                     return
                 for name, args in parsed:
@@ -1229,7 +1392,14 @@ class OpenAIAdapter:
                 "completion_tokens": max(0, completion_tokens),
                 "total_tokens": max(0, prompt_tokens) + max(0, completion_tokens),
             }
+            generation_stopped = (
+                int(done.get("stopped", 0) or 0) != 0
+                or (cancel_event is not None and cancel_event.is_set())
+            )
             if loop_aborted:
+                self.active_messages = None
+            elif generation_stopped:
+                # Partial/aborted output must not poison the incremental chat state.
                 self.active_messages = None
             else:
                 assistant_msg: dict[str, Any] = {"role": "assistant", "content": text}
@@ -1249,7 +1419,31 @@ class OpenAIAdapter:
                 "no_think": no_think,
                 "think_budget": think_budget,
                 "loop_aborted": loop_aborted,
+                "aborted": loop_aborted or generation_stopped,
             }
+            _trace_write({
+                "event": "response",
+                "ts": time.time(),
+                "incremental": incremental,
+                "finish_reason": finish_reason,
+                "usage": usage,
+                "content_len": len(text),
+                "content_head": text[:400],
+                "content_tail": text[-300:],
+                "reasoning_len": len(reasoning),
+                "tool_calls": [
+                    {
+                        "name": tc.get("function", {}).get("name"),
+                        "args_len": len(str(tc.get("function", {}).get("arguments", ""))),
+                        "args_head": str(tc.get("function", {}).get("arguments", ""))[:400],
+                    }
+                    for tc in tool_calls
+                ],
+                "loop_aborted": loop_aborted,
+                "done_gen": done.get("gen"),
+                "done_stopped": done.get("stopped"),
+                "done_ctx": done.get("ctx"),
+            })
             return text, meta, content_parts
 
     def close(self) -> None:
@@ -1299,6 +1493,15 @@ class Handler(BaseHTTPRequestHandler):
         self._cors_headers()
         self.end_headers()
         self.wfile.write(raw)
+
+    def _run_inference(
+        self,
+        body: dict[str, Any],
+        on_delta: Optional[Callable[[str, Any], None]],
+        cancel_event: threading.Event,
+    ) -> tuple[str, dict[str, Any], list[str]]:
+        with ClientDisconnectWatcher(self.connection, cancel_event):
+            return self.adapter.chat_completion(body, on_delta, cancel_event)
 
     def _check_auth(self) -> bool:
         api_key = self.adapter.args.api_key
@@ -1375,13 +1578,18 @@ class Handler(BaseHTTPRequestHandler):
         req_model = str(raw_body.get("model") or self.adapter.model_id)
         cid = "msg_" + uuid.uuid4().hex
         if not stream:
+            cancel_event = threading.Event()
             try:
-                text, meta, _ = self.adapter.chat_completion(internal_body, None)
+                text, meta, _ = self._run_inference(internal_body, None, cancel_event)
+            except ClientDisconnected:
+                return
             except ModelError as exc:
                 self._send_anthropic_error(exc.status, str(exc))
                 return
             except Exception as exc:
                 self._send_anthropic_error(500, f"inference failed: {exc}", "api_error")
+                return
+            if cancel_event.is_set():
                 return
             tool_calls = meta.get("tool_calls") or []
             content_blocks: list[dict[str, Any]] = []
@@ -1515,8 +1723,11 @@ class Handler(BaseHTTPRequestHandler):
                 elif kind == "tool_call" and isinstance(data, dict):
                     send_tool_call(data)
 
+            cancel_event = threading.Event()
             try:
-                text, meta, _ = self.adapter.chat_completion(internal_body, on_delta)
+                text, meta, _ = self._run_inference(internal_body, on_delta, cancel_event)
+                if cancel_event.is_set():
+                    return
                 if text_index is None and not meta.get("tool_calls"):
                     ensure_text_block()
                 close_text_block()
@@ -1527,10 +1738,14 @@ class Handler(BaseHTTPRequestHandler):
                     "usage": {"output_tokens": int(meta["usage"].get("completion_tokens", 0))},
                 })
                 write_event("message_stop", {"type": "message_stop"})
+            except ClientDisconnected:
+                return
             except ModelError as exc:
-                write_event("error", {"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}})
+                if not cancel_event.is_set():
+                    write_event("error", {"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}})
             except Exception as exc:
-                write_event("error", {"type": "error", "error": {"type": "api_error", "message": f"inference failed: {exc}"}})
+                if not cancel_event.is_set():
+                    write_event("error", {"type": "error", "error": {"type": "api_error", "message": f"inference failed: {exc}"}})
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
@@ -1597,8 +1812,11 @@ class Handler(BaseHTTPRequestHandler):
         created = int(time.time())
 
         if not stream:
+            cancel_event = threading.Event()
             try:
-                text, meta, _ = self.adapter.chat_completion(body, None)
+                text, meta, _ = self._run_inference(body, None, cancel_event)
+            except ClientDisconnected:
+                return
             except ModelError as exc:
                 err_obj = {"message": str(exc), "type": "invalid_request_error"}
                 if exc.code:
@@ -1607,6 +1825,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             except Exception as exc:
                 self._send_json(500, {"error": {"message": f"inference failed: {exc}", "type": "server_error"}})
+                return
+            if cancel_event.is_set():
                 return
             tool_calls = meta.get("tool_calls") or []
             msg: dict[str, Any] = {
@@ -1669,22 +1889,50 @@ class Handler(BaseHTTPRequestHandler):
                 nonlocal first_sent, tool_chunk_index
                 if disconnected:
                     return
-                delta: dict[str, Any] = {}
-                if role is not None and not first_sent:
-                    delta["role"] = role
-                    first_sent = True
                 if kind == "tool_call" and isinstance(tool_call, dict):
-                    delta["tool_calls"] = [{
-                        "index": tool_chunk_index,
+                    idx = tool_chunk_index
+                    tool_chunk_index += 1
+                    delta0: dict[str, Any] = {}
+                    if role is not None and not first_sent:
+                        delta0["role"] = role
+                        first_sent = True
+                    delta0["tool_calls"] = [{
+                        "index": idx,
                         "id": tool_call.get("id", ""),
                         "type": "function",
                         "function": {
                             "name": tool_call.get("function", {}).get("name", ""),
-                            "arguments": tool_call.get("function", {}).get("arguments", "{}"),
+                            "arguments": "",
                         },
                     }]
-                    tool_chunk_index += 1
-                elif text:
+                    write_sse({
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": req_model,
+                        "choices": [{"index": 0, "delta": delta0, "finish_reason": None}],
+                    })
+                    args_str = str(tool_call.get("function", {}).get("arguments", "{}"))
+                    if args_str:
+                        delta1 = {
+                            "tool_calls": [{
+                                "index": idx,
+                                "function": {"arguments": args_str},
+                            }]
+                        }
+                        write_sse({
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": req_model,
+                            "choices": [{"index": 0, "delta": delta1, "finish_reason": None}],
+                        })
+                    return
+                delta: dict[str, Any] = {}
+                if role is not None and not first_sent:
+                    delta["role"] = role
+                    first_sent = True
+                if text:
                     if kind == "reasoning":
                         delta["reasoning_content"] = text
                     else:
@@ -1699,10 +1947,13 @@ class Handler(BaseHTTPRequestHandler):
                     "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                 })
 
+            cancel_event = threading.Event()
             try:
                 if stop_used:
                     emit_chunk("content", "", role="assistant")
-                    text, meta, _ = self.adapter.chat_completion(body, None)
+                    text, meta, _ = self._run_inference(body, None, cancel_event)
+                    if cancel_event.is_set():
+                        return
                     if meta.get("reasoning"):
                         emit_chunk("reasoning", meta["reasoning"], role="assistant")
                     if text:
@@ -1715,7 +1966,9 @@ class Handler(BaseHTTPRequestHandler):
                             emit_chunk("tool_call", role="assistant", tool_call=piece)
                         elif isinstance(piece, str):
                             emit_chunk(kind, piece, role="assistant")
-                    text, meta, _ = self.adapter.chat_completion(body, on_delta)
+                    text, meta, _ = self._run_inference(body, on_delta, cancel_event)
+                    if cancel_event.is_set():
+                        return
                     if not first_sent:
                         emit_chunk("content", "", role="assistant")
 
@@ -1741,13 +1994,17 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         pass
+            except ClientDisconnected:
+                return
             except ModelError as exc:
-                err_obj = {"message": str(exc), "type": "invalid_request_error"}
-                if exc.code:
-                    err_obj["code"] = exc.code
-                write_sse({"error": err_obj})
+                if not cancel_event.is_set():
+                    err_obj = {"message": str(exc), "type": "invalid_request_error"}
+                    if exc.code:
+                        err_obj["code"] = exc.code
+                    write_sse({"error": err_obj})
             except Exception as exc:
-                write_sse({"error": {"message": f"inference failed: {exc}", "type": "server_error"}})
+                if not cancel_event.is_set():
+                    write_sse({"error": {"message": f"inference failed: {exc}", "type": "server_error"}})
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
