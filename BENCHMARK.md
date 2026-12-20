@@ -71,3 +71,75 @@ Document frequency (`df = 0..8`) across the 5120 pairs: `df=0: 1760 (34.4%)`, `d
 
 ### Why Centering-Only (`V1`) Won
 Subtracting the document mean (`V1`) suppresses the `1004` (`19.6%`) ubiquitous background experts that fire in every chunk, nearly doubling the mean margin (`+0.0219 → +0.0406`), more than doubling the Top-1 hit margin (`+0.0268 → +0.0598`), and eliminating both fragile `+0.0000` ties. Adding IDF (`V3`–`V5`) or Z-score normalization (`V6`) on a small `N=8` intra-domain corpus over-weights rare `df=1` noise experts that do not generalize across English-to-Polish queries or paraphrases. Because `src/user_engram_moe_fp.hpp` already supports optional `bg_mean` subtraction (`V1`), IDF weighting was **not** added.
+
+---
+
+## 4. Derivative Deployment Validation — API, 128K Context, Prompt Cache & Tools
+
+The upstream sections above were measured on the original GMKtec N100 host. The
+OpenAI/Anthropic API, prompt-prefix cache, tool calling and long-context changes
+in this derivative were validated on a different, explicitly documented
+reference environment:
+
+- **Host:** Linux LXC container on Intel **Core i7-12700T** (8 online logical CPUs exposed to the container; **4 OpenMP threads** used), **Intel UHD Graphics 770** Vulkan DP4A iGPU prefill
+- **RAM:** 8 GiB total (model auto-caps pinned hot experts via `[MEM-GUARD]`)
+- **Model files:** `Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated` GGUF, Engram `Qwen4-35B-A3B-ngram-IQ4_NL`, tiered cache `Qwen4-35B-A3B-IQ3_XXS-IQ4NL-hybrid25.n100cache`
+- **Important:** these numbers are not directly comparable to the N100 tables above; they document the API/cache/tool-calling deployment profile.
+
+### 4.1 Strict correctness and pipeline throughput
+
+Commands (strict hashes):
+
+```bash
+./build/dynamic_engram_cli <MODEL> --engram <ENGRAM> --cache <CACHE> \
+  --threads 4 --max-seq 512 --no-batch-prefill --no-igpu --no-suffix \
+  --no-fr-spec --moe-spec-budget 0 --no-think --temp 0 \
+  --prompt-file <PROMPT> --gen <GEN>
+```
+
+| Check | Result |
+|---|---|
+| strict1 (gen 40) | `747f1354718cc04f3caa9820804d7b2e` |
+| strict2 (gen 160) | `aff60e95e85ef0c96deed739da1319fc` |
+| strict3 (gen 400) | `89fb2708711fee16dd364557d5c74e57` |
+| pipeline MTP / non-MTP (`prompt3`, gen 400) | `52b7fd1a23d2583391b85e17458fc27c` (identical) |
+
+Pipeline performance (same deployment, `--threads 4 --max-seq 512 --no-suffix --no-fr-spec --moe-spec-budget 0 --no-think --temp 0`):
+
+| Mode | Decode mean | Best step | Prefill | VmRSS |
+|---|---:|---:|---:|---:|
+| MTP blk.40 active | **31.16 tok/s** | 42.24 tok/s | 1379 ms (60.2 tok/s) | 6017 MiB |
+| `--no-mtp` | **20.25 tok/s** | 24.63 tok/s | 1332 ms (62.3 tok/s) | 5881 MiB |
+
+### 4.2 128K context window and sparse QSA
+
+- API launched with `--max-seq 131072` (`API_MAX_SEQ=131072`), safe `[MEM-GUARD]` hot-expert cap (~70–78 per layer), `/health` reported `max_seq=131072` and `VmRSS ~5.3–5.6 GiB`.
+- `MAX_SC` in `qwen4_qsa_f32_i8_gqa4` raised from 2048 to 2056 so QSA selection (2048 top tokens + up to 3 tail tokens) does not overflow when context passes 2048.
+- Sparse-QSA smoke test: 2248-token prompt prefilled in **30.19 s** (~74.5 tok/s), answered coherently in the same API process.
+
+### 4.3 Persistent prompt-prefix cache (OpenCode / Claude Code)
+
+`src/qwen4_prompt_cache.hpp` stores token-exact ChatML system/tools-prefix
+states (boundary checkpoint, ~512-token pre-tail checkpoint, and learned shared
+anchors) in `~/.cache/n100-prompt-cache/`; tests were on the deployment above.
+
+| Scenario | Cold | Cache hit |
+|---|---:|---:|
+| 665-token system prompt (new conversation) | **9.71 s** | **0.87 s** (647/665 restored, 18 suffix tokens, state load ~8 ms, 40.6 MiB) |
+| Same system, changed date/cwd tail | 7.84 s (pre-tail restore) | **0.84 s** (learned anchor) |
+| 831-token system + 3 tool schemas | **15.46 s** | **2.84 s** (803/833 restored, 30 suffix tokens) |
+| Real OpenCode session (~6.1k-token system prompt, observed during validation) | **101.0 s** prefill | **1.31 s** (6131/6195 restored, 64 suffix tokens; 103.7 MiB state) |
+
+Claude Code's volatile `x-anthropic-billing-header: ...;` prefix is stripped
+before tokenization; varying `cch`/`cc_version` values still hit the cache
+through `POST /v1/messages`, including streaming.
+
+### 4.4 Thinking levels, response limit and tool calling
+
+- Default response limit: **16384 tokens** (`API_DEFAULT_MAX_TOKENS=16384`), configurable; `API_MAX_SEQ=131072`.
+- Thinking aliases: `qwen4-35b-a3b` / `-think-off` (no reasoning), `-think-low` (256-token budget), `-think-medium` (1024), `-think-high` (4096); `reasoning_effort` can override per request (`off/low/medium/high/max`).
+- OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` tool calling verified non-stream and streaming:
+  - Qwen4 `<tool_call><function=...><parameter=...>` template plus special-token recognition for `<tool_call>` / `</tool_call>` / `<tool_response>` / `</tool_response>`.
+  - Tool results continue through an incremental `CONT_B64` state path.
+  - Observed tool-result follow-up latency: **~1.1–1.6 s** (e.g., `read_file` → `"Ola mundo"` final answer).
+  - Tool names/arguments are sanitized against supplied schemas; Qwen4 XML, JSON fallback and `<function_calls><invoke ...>` variants are parsed.

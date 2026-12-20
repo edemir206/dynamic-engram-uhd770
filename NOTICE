@@ -1,0 +1,21 @@
+dynamic-engram-engine
+=====================
+
+This repository is a derivative of the original dynamic-engram-engine project:
+
+  Upstream:  https://github.com/marcin-titkin/dynamic-engram-engine
+  Author:    Teitekaien / marcin-titkin
+  License:   Apache License, Version 2.0 (see LICENSE)
+  Base:      v1.0.4-sieve1024-pleq4-7-g99b5f59 (commit 99b5f59)
+
+The original runtime, kernels, architecture, CLI and Intel N100 optimization
+work are the work of the upstream authors. This repository retains the
+Apache-2.0 license and adds derivative work maintained by:
+
+  Edemir Santos de Paula (edemir206)
+  https://github.com/edemir206
+
+Additions in this repository include the OpenAI/Anthropic-compatible HTTP API,
+Open WebUI launchers/integration, persistent system/tools prompt-prefix cache,
+thinking-level controls, OpenAI/Anthropic tool calling, 128K-context validation
+and additional deployment benchmarks/documentation.
