@@ -1,13 +1,15 @@
 <p align="center">
-  <img src="assets/banner.png" alt="dynamic-engram-engine — Offline C++20 MoE + Engram Engine for Intel N100" width="100%" />
+  <img src="assets/banner.png" alt="dynamic-engram-uhd770 — Offline C++20 MoE + Engram Engine for Intel UHD 770 / N100" width="100%" />
 </p>
 
-# dynamic-engram-engine
+# dynamic-engram-uhd770
+
+**Intel UHD 770 Edition** — offline C++20 MoE + Engram inference engine for Intel integrated GPUs and low-TDP edge CPUs.
 
 > **Derived from the original `dynamic-engram-engine` project** by **Teitekaien / marcin-titkin**:
 > [github.com/marcin-titkin/dynamic-engram-engine](https://github.com/marcin-titkin/dynamic-engram-engine).
 > The original runtime, kernels, architecture and Intel N100 optimization work are theirs, licensed under
-> Apache-2.0. This repository is maintained by **Edemir Santos de Paula ([edemir206](https://github.com/edemir206))**
+> Apache-2.0. This repository (`edemir206/dynamic-engram-uhd770`) is maintained by **Edemir Santos de Paula ([edemir206](https://github.com/edemir206))**
 > and adds the OpenAI/Anthropic API, Open WebUI integration, persistent prompt-prefix cache, thinking levels,
 > tool calling, 128K-context support and additional validation/benchmarks. See [NOTICE](NOTICE).
 
@@ -111,8 +113,8 @@ sudo apt install -y poppler-utils tesseract-ocr
 
 ### 2. Clone, check CPU, and build
 ```bash
-git clone https://github.com/edemir206/dynamic-engram-engine.git
-cd dynamic-engram-engine
+git clone https://github.com/edemir206/dynamic-engram-uhd770.git
+cd dynamic-engram-uhd770
 ./ui/setup_and_build.sh
 ```
 The script verifies required CPU flags (`AVX2`, `FMA3`, `F16C`, `AVX-VNNI`), compiles `dynamic_engram_cli`, and runs the `ctest` smoke suite.

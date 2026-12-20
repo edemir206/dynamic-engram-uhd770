@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-echo "=== dynamic-engram-engine: Environment Check & Build ==="
+echo "=== dynamic-engram-uhd770: Environment Check & Build ==="
 
 # 1. Check required x86_64 CPU instruction sets
 if [[ -r /proc/cpuinfo ]]; then
