@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import codecs
 import contextlib
 import json
 import os
@@ -45,6 +46,44 @@ THINK_LEVELS = {
     "max": 8192,
 }
 ANTHROPIC_BILLING_MARKER = "x-anthropic-billing-header:"
+
+
+def normalize_harness_model_identity(text: str, model_id: str) -> str:
+    """Canonicalize per-alias model identity lines in agent system prompts.
+
+    Agent harnesses such as OpenCode inject the selected model alias into their
+    system prompt (for example ``- Name: ... (think high)`` and
+    ``- Model ID: ...-think-high``). Switching between API aliases would then
+    change tokens near the start of the system prompt and miss the shared
+    prompt-prefix cache. Replace just those identity lines with stable values;
+    reasoning behavior is controlled by ``no_think``/``think_budget`` passed to
+    the CLI, not by the alias text in the harness prompt.
+    """
+    if not isinstance(text, str) or ("# Your Model" not in text and "Model ID:" not in text):
+        return text
+    out: list[str] = []
+    in_model_section = False
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped == "# Your Model":
+            in_model_section = True
+            out.append(line)
+            continue
+        if in_model_section and (line.startswith("# ") or line.startswith("## ")):
+            in_model_section = False
+        if in_model_section:
+            if stripped.startswith("- Name:"):
+                indent = line[: len(line) - len(line.lstrip())]
+                eol = "\n" if line.endswith("\n") else ""
+                out.append(f"{indent}- Name: Qwen4 35B-A3B (local){eol}")
+                continue
+            if stripped.startswith("- Model ID:"):
+                indent = line[: len(line) - len(line.lstrip())]
+                eol = "\n" if line.endswith("\n") else ""
+                out.append(f"{indent}- Model ID: {model_id}{eol}")
+                continue
+        out.append(line)
+    return "".join(out)
 
 
 def normalize_anthropic_billing_header(text: str) -> str:
@@ -596,6 +635,11 @@ class OpenAIAdapter:
             stdout=subprocess.PIPE,
             stderr=None,  # let model logs go to the server terminal
             text=True,
+            encoding="utf-8",
+            # The CLI streams raw BPE byte pieces; a token can be only one
+            # byte of a multi-byte UTF-8 character. surrogateescape keeps those
+            # bytes intact so _read_until can reassemble valid UTF-8 text.
+            errors="surrogateescape",
             bufsize=1,
         )
         self._wait_ready()
@@ -637,6 +681,7 @@ class OpenAIAdapter:
 
     def _read_until(self, want_types: set[str], on_token: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
         assert self.proc is not None and self.proc.stdout is not None
+        utf8_decoder = codecs.getincrementaldecoder("utf-8")("replace")
         while True:
             line = self.proc.stdout.readline()
             if not line:
@@ -654,9 +699,21 @@ class OpenAIAdapter:
             typ = ev.get("type")
             if typ == "tok":
                 if on_token is not None:
-                    on_token(ev.get("text", ""))
+                    piece = ev.get("text", "")
+                    if isinstance(piece, str):
+                        try:
+                            raw_bytes = piece.encode("utf-8", "surrogateescape")
+                        except UnicodeEncodeError:
+                            raw_bytes = piece.encode("utf-8", "replace")
+                        text = utf8_decoder.decode(raw_bytes, final=False)
+                        if text:
+                            on_token(text)
                 continue
             if typ in want_types:
+                if on_token is not None:
+                    tail = utf8_decoder.decode(b"", final=True)
+                    if tail:
+                        on_token(tail)
                 return ev
             if typ in ("ready", "prefill", "reset_ok", "set_ok", "state_saved", "state_loaded"):
                 continue
@@ -768,6 +825,7 @@ class OpenAIAdapter:
                 content = str(content)
             if role == "system":
                 content = normalize_anthropic_billing_header(content)
+                content = normalize_harness_model_identity(content, self.model_id)
             msg: dict[str, Any] = {"role": role, "content": content}
             if role == "assistant":
                 raw_tcs = item.get("tool_calls")
@@ -801,6 +859,7 @@ class OpenAIAdapter:
                     parts.append(str(block.get("text", "")))
             sys_text = "\n\n".join(p for p in parts if p)
         sys_text = normalize_anthropic_billing_header(sys_text)
+        sys_text = normalize_harness_model_identity(sys_text, self.model_id)
         if sys_text:
             messages.append({"role": "system", "content": sys_text})
 
@@ -973,10 +1032,11 @@ class OpenAIAdapter:
         think_budget: int,
     ) -> str:
         effort = self._qwen_effort(no_think, think_budget)
-        out = "<|im_start|>system\nReasoning effort is set to " + effort + "."
+        out = ""
         if tools:
-            out += (
-                "\n\n# Tools\n\n"
+            out = (
+                "<|im_start|>system\n"
+                "# Tools\n\n"
                 "You may call one or more functions to assist with the user query.\n\n"
                 "You are provided with function signatures within <tools></tools> XML tags:\n"
                 "<tools>\n"
@@ -992,10 +1052,22 @@ class OpenAIAdapter:
                 "</parameter>\n"
                 "</function>\n"
                 "</tool_call>"
+                "<|im_end|>\n"
             )
-        out += "<|im_end|>\n"
+        # Emit the effort preamble as the final system block, just before the
+        # first user turn. The shared tools/harness prefix stays token-identical
+        # across model aliases and thinking levels; only the short effort block
+        # differs, so the prompt cache can reuse the common prefix (and learn an
+        # anchor right before this block on the first alias switch).
+        effort_block = (
+            "<|im_start|>system\nReasoning effort is set to " + effort + ".<|im_end|>\n"
+        )
+        effort_inserted = False
         for msg in messages:
             role = msg["role"]
+            if not effort_inserted and role != "system":
+                out += effort_block
+                effort_inserted = True
             content = msg.get("content", "")
             if role in ("system", "user"):
                 out += f"<|im_start|>{role}\n{content}<|im_end|>\n"
@@ -1034,6 +1106,8 @@ class OpenAIAdapter:
                 out += "<|im_end|>\n"
             elif role == "tool":
                 out += f"<|im_start|>tool\n{content}\n<|im_end|>\n"
+        if not effort_inserted:
+            out += effort_block
         return out
 
     def _run_full_prompt(
