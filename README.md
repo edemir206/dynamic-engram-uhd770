@@ -399,6 +399,14 @@ deployment a controlled decode test improved from ~28 to ~37 tok/s. Lowering
 `API_MAX_SEQ` raises the hot-expert cap further (`32K` ≈105, `16K` ≈111 experts)
 at the cost of a smaller context window and one-time prompt-cache re-warm.
 
+With more RAM, raise `--hot-experts` while keeping the flags above. On the
+reference deployment with 12 GiB the CLI's default `144/256` hot experts fit
+without `[MEM-GUARD]` capping; with 14 GiB, `--hot-experts 210` pinned
+`210/256` experts (7.68 GiB) with ~2.2 GiB system memory still available and
+measured ~33.8 tok/s for short Python code, ~24.6 tok/s for prose, and ~40 tok/s
+on a repetitive decode test. `[MEM-GUARD]` still automatically caps the value
+if available memory is lower than expected.
+
 ---
 
 ## Persistent Prompt-Prefix Cache
