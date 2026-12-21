@@ -621,6 +621,8 @@ class OpenAIAdapter:
             cmd.append("--no-suffix")
         if args.no_fr_spec:
             cmd.append("--no-fr-spec")
+        if args.moe_spec_budget is not None:
+            cmd += ["--moe-spec-budget", str(max(0, args.moe_spec_budget))]
         if args.no_mtp:
             cmd.append("--no-mtp")
         if args.no_igpu:
@@ -2109,6 +2111,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--think", action="store_true", help="Do not force --no-think (reasoning is experimental via API)")
     p.add_argument("--no-suffix", action="store_true")
     p.add_argument("--no-fr-spec", action="store_true")
+    p.add_argument("--moe-spec-budget", type=int, default=None)
     p.add_argument("--no-mtp", action="store_true")
     p.add_argument("--no-igpu", action="store_true")
     p.add_argument("--cli-arg", action="append", default=[], help="extra argument passed to dynamic_engram_cli")

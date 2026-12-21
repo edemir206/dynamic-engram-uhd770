@@ -386,6 +386,19 @@ API launcher (`ui/start_openai_api.sh` / `tools/openai_server.py`):
 
 Additional CLI flags can be passed through the launcher, e.g. `./ui/start_openai_api.sh --no-mtp`.
 
+On 8 GiB hosts, keeping the 128K context reserves ~1.5 GiB for INT8 KV cache and
+`[MEM-GUARD]` caps pinned hot experts (for example 74–79/256). For faster decode
+without reducing context, disable the speculative defaults used by the CLI:
+
+```bash
+./ui/start_openai_api.sh --no-suffix --no-fr-spec --moe-spec-budget 0
+```
+
+This keeps `--max-seq 131072` while avoiding speculative overhead; on the reference
+deployment a controlled decode test improved from ~28 to ~37 tok/s. Lowering
+`API_MAX_SEQ` raises the hot-expert cap further (`32K` ≈105, `16K` ≈111 experts)
+at the cost of a smaller context window and one-time prompt-cache re-warm.
+
 ---
 
 ## Persistent Prompt-Prefix Cache
