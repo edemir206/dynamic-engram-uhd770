@@ -460,6 +460,21 @@ Recommended settings for this single-stream engine:
   queue behind or ahead of chat requests.
 - Keep one active user/session for predictable latency.
 - Keep `API_KEY` enabled and put TLS/reverse proxy (Caddy/nginx) in front for internet exposure.
+- Enable model capability **Usage** so Open WebUI requests `stream_options.include_usage` and stores the
+  API usage object on each assistant message.
+
+### Show tokens/s per response
+
+The adapter adds generation timing from the engine to the OpenAI `usage` object:
+`response_token/s` (decode speed), `prompt_token/s` (prefill speed), `decode_ms` and `prefill_ms`.
+Standard OpenAI clients ignore these extra numeric fields.
+
+In Open WebUI, enable **Usage** in the model capabilities (or set the global default
+`Admin Panel → Settings → Models → Model Defaults` / config key `models.default_metadata` to
+`{"capabilities": {"usage": true}}`). After a response finishes, click the **Info (i)** button under the
+assistant message; the tooltip shows `response_token/s`, `prompt_tokens`, `completion_tokens`,
+`decode_ms` and `prefill_ms`. This is the engine's actual decode rate (the CLI's `tok_s`), shown after
+the response completes rather than as a live streaming counter.
 
 ### LXC/Proxmox fallback (no nested Docker namespaces)
 

@@ -1468,6 +1468,23 @@ class OpenAIAdapter:
                 "completion_tokens": max(0, completion_tokens),
                 "total_tokens": max(0, prompt_tokens) + max(0, completion_tokens),
             }
+            # Generation timing reported by the CLI's `done` event.  These extra
+            # numeric usage fields are ignored by standard OpenAI clients and are
+            # shown in Open WebUI's per-message Info popup.
+            try:
+                decode_tok_s = float(done.get("tok_s", 0.0) or 0.0)
+                prefill_tok_s = float(done.get("prefill_tok_s", 0.0) or 0.0)
+                prefill_ms = float(done.get("prefill_ms", 0.0) or 0.0)
+                if decode_tok_s > 0.0:
+                    usage["response_token/s"] = round(decode_tok_s, 2)
+                    if completion_tokens > 1:
+                        usage["decode_ms"] = int(round(1000.0 * (completion_tokens - 1) / decode_tok_s))
+                if prefill_tok_s > 0.0:
+                    usage["prompt_token/s"] = round(prefill_tok_s, 1)
+                if prefill_ms > 0.0:
+                    usage["prefill_ms"] = int(round(prefill_ms))
+            except (TypeError, ValueError):
+                pass
             generation_stopped = (
                 int(done.get("stopped", 0) or 0) != 0
                 or (cancel_event is not None and cancel_event.is_set())
