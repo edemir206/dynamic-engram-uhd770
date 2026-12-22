@@ -572,6 +572,188 @@ class ToolCallSplitter:
         self.close_tag = ""
 
 
+def _collect_schema_types(schema: Any) -> set[str]:
+    types: set[str] = set()
+    if isinstance(schema, dict):
+        value = schema.get("type")
+        if isinstance(value, str):
+            types.add(value)
+        elif isinstance(value, list):
+            types.update(item for item in value if isinstance(item, str))
+        for key in ("anyOf", "oneOf", "allOf"):
+            alternatives = schema.get(key)
+            if isinstance(alternatives, list):
+                for alternative in alternatives:
+                    types.update(_collect_schema_types(alternative))
+    return types
+
+
+def _repair_value_against_schema(value: Any, schema: Any) -> Any:
+    """Coerce common model argument glitches for a JSON-schema property.
+
+    Small local models occasionally stringify nested arrays/objects or emit
+    booleans/numbers as strings.  Unwrapping those only when the tool schema
+    expects a collection/scalar keeps normal string fields untouched.
+    """
+    types = _collect_schema_types(schema)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped:
+            if stripped.startswith("[") and "array" in types:
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, list):
+                        value = parsed
+                except Exception:
+                    pass
+            elif stripped.startswith("{") and "object" in types:
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, dict):
+                        value = parsed
+                except Exception:
+                    pass
+            elif "boolean" in types and stripped.lower() in ("true", "false"):
+                value = stripped.lower() == "true"
+            elif "integer" in types and re.fullmatch(r"[+-]?\d+", stripped):
+                try:
+                    value = int(stripped)
+                except Exception:
+                    pass
+            elif "number" in types and re.fullmatch(
+                r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", stripped
+            ):
+                try:
+                    value = float(stripped)
+                except Exception:
+                    pass
+    if isinstance(value, list) and isinstance(schema, dict):
+        item_schema = schema.get("items")
+        if not isinstance(item_schema, dict):
+            for key in ("anyOf", "oneOf"):
+                for alt in schema.get(key) or []:
+                    if isinstance(alt, dict) and isinstance(alt.get("items"), dict):
+                        item_schema = alt["items"]
+                        break
+                if isinstance(item_schema, dict):
+                    break
+        if isinstance(item_schema, dict):
+            value = [_repair_value_against_schema(item, item_schema) for item in value]
+    elif isinstance(value, dict) and isinstance(schema, dict):
+        properties = schema.get("properties")
+        if not isinstance(properties, dict):
+            for key in ("anyOf", "oneOf"):
+                for alt in schema.get(key) or []:
+                    if isinstance(alt, dict) and isinstance(alt.get("properties"), dict):
+                        properties = alt["properties"]
+                        break
+                if isinstance(properties, dict):
+                    break
+        if isinstance(properties, dict):
+            value = {
+                k: _repair_value_against_schema(v, properties.get(k)) if k in properties else v
+                for k, v in value.items()
+            }
+    return value
+
+
+def _split_embedded_parameters(args: dict[str, Any], allowed: set[str]) -> None:
+    """Recover `<parameter=name>` blocks accidentally embedded in a value.
+
+    Example: when the model omits `</parameter>` after a title and writes
+    `Landing Page</title>\\n<parameter=open>\\ntrue`, the XML parser sees one
+    oversized title value.  Split those trailing tags into real arguments and
+    strip an orphan closing tag left in the preceding text.
+    """
+    for key, raw in list(args.items()):
+        if not isinstance(raw, str):
+            continue
+        matches = list(
+            re.finditer(r"(?:^|\r?\n)[ \t]*<parameter=([^>\n]+)>[ \t]*(?:\r?\n)?", raw)
+        )
+        if not matches:
+            continue
+        if not any(
+            m.group(1).strip() in allowed and m.group(1).strip() != key and m.group(1).strip() not in args
+            for m in matches
+        ):
+            continue
+        first = matches[0]
+        prefix = raw[: first.start()].rstrip("\r\n \t")
+        closing = re.search(r"</([A-Za-z][A-Za-z0-9:-]*)>\s*$", prefix)
+        if closing:
+            tag = closing.group(1).lower()
+            if f"<{tag}" not in prefix.lower():
+                prefix = prefix[: closing.start()].rstrip()
+        args[key] = prefix
+        for idx, match in enumerate(matches):
+            param = match.group(1).strip()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
+            param_value = raw[match.end():end].strip()
+            if param_value.endswith("</parameter>"):
+                param_value = param_value[: -len("</parameter>")].rstrip()
+            if param in allowed and param_value:
+                args.setdefault(param, _parse_tool_value(param_value))
+
+
+def repair_tool_arguments(
+    name: str,
+    args: dict[str, Any],
+    allowed: set[str],
+    schema: Any = None,
+) -> dict[str, Any]:
+    args = dict(args) if isinstance(args, dict) else {}
+    if allowed:
+        _split_embedded_parameters(args, allowed)
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(properties, dict):
+        properties = {}
+    repaired: dict[str, Any] = {}
+    for key, value in args.items():
+        if allowed and key not in allowed:
+            continue
+        repaired[key] = _repair_value_against_schema(value, properties.get(key)) if key in properties else value
+
+    # Qwen4-35B-A3B sometimes omits manage_artifact.method, stringifies
+    # operations and drops operation "op".  Infer the obvious intent and
+    # normalize each operation so Open WebUI receives the documented shape.
+    if name == "manage_artifact":
+        operations = repaired.get("operations")
+        if isinstance(operations, str):
+            try:
+                parsed = json.loads(operations)
+                if isinstance(parsed, (list, dict)):
+                    operations = parsed
+            except Exception:
+                pass
+        if isinstance(operations, dict):
+            operations = [operations]
+        if isinstance(operations, list):
+            normalized_ops: list[Any] = []
+            for item in operations:
+                if isinstance(item, str):
+                    try:
+                        item = json.loads(item)
+                    except Exception:
+                        pass
+                if isinstance(item, dict):
+                    item = dict(item)
+                    if "op" not in item and ("content" in item or "source" in item):
+                        item["op"] = "put"
+                normalized_ops.append(item)
+            repaired["operations"] = normalized_ops
+        if not repaired.get("method"):
+            if repaired.get("id"):
+                repaired["method"] = (
+                    "update"
+                    if any(k in repaired for k in ("operations", "title", "tools", "state"))
+                    else "view"
+                )
+            elif repaired.get("title") or repaired.get("operations"):
+                repaired["method"] = "create"
+    return repaired
+
+
 class OpenAIAdapter:
     def __init__(self, args: argparse.Namespace):
         self.args = args
@@ -1331,12 +1513,14 @@ class OpenAIAdapter:
 
             tool_names = [str(t.get("function", {}).get("name", "")) for t in tools]
             tool_props: dict[str, set[str]] = {}
+            tool_params: dict[str, dict[str, Any]] = {}
             for t in tools:
                 fn = t.get("function", {})
                 tn = str(fn.get("name", ""))
                 params = fn.get("parameters", {})
                 props = params.get("properties", {}) if isinstance(params, dict) else {}
                 tool_props[tn] = set(props.keys()) if isinstance(props, dict) else set()
+                tool_params[tn] = params if isinstance(params, dict) else {}
 
             def sanitize_tool_name(name: str) -> str:
                 if not name or name in tool_names:
@@ -1359,14 +1543,13 @@ class OpenAIAdapter:
                         if isinstance(v, dict) and (set(v.keys()) & allowed):
                             args = dict(v)
                             break
-                    args = {k: v for k, v in args.items() if k in allowed}
                 else:
                     for k in ("parameters", "arguments", "input"):
                         v = args.get(k)
                         if isinstance(v, dict) and len(args) <= 3:
                             args = dict(v)
                             break
-                return args
+                return repair_tool_arguments(name, args, allowed, tool_params.get(name))
 
             def emit_tool_raw(raw: str) -> None:
                 if loop_aborted:
