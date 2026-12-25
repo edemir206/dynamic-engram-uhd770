@@ -809,6 +809,12 @@ class OpenAIAdapter:
             cmd.append("--no-mtp")
         if args.no_igpu:
             cmd.append("--no-igpu")
+        # The CLI's interactive defaults (repeat 1.10 / presence 0.50) are too
+        # aggressive for API chat quality; upstream's launcher uses 1.05 / 0.0.
+        cmd += [
+            "--repeat-penalty", f"{args.repeat_penalty:.4f}",
+            "--presence-penalty", f"{args.presence_penalty:.4f}",
+        ]
         if args.cli_arg:
             cmd.extend(args.cli_arg)
 
@@ -2307,6 +2313,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--default-max-tokens", type=int, default=int(os.environ.get("API_DEFAULT_MAX_TOKENS", "16384")))
     p.add_argument("--think-budget", type=int, default=int(os.environ.get("API_THINK_BUDGET", "512")))
     p.add_argument("--default-temperature", type=float, default=float(os.environ.get("API_DEFAULT_TEMPERATURE", "0.7")))
+    p.add_argument("--repeat-penalty", type=float, default=float(os.environ.get("API_REPEAT_PENALTY", "1.05")))
+    p.add_argument("--presence-penalty", type=float, default=float(os.environ.get("API_PRESENCE_PENALTY", "0.0")))
     p.add_argument("--system-prompt", default=os.environ.get("API_SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT))
     p.add_argument("--think", action="store_true", help="Do not force --no-think (reasoning is experimental via API)")
     p.add_argument("--no-suffix", action="store_true")
