@@ -492,7 +492,11 @@ LXC), `ui/run_openwebui_local.sh` runs the official Open WebUI rootfs through `o
 private mount namespace. Prepare the image layers and write the overlay lowerdir list to
 `/models/openwebui-lowerdirs.txt`, then run the script under a systemd service or `unshare -m`. All paths
 are configurable via `OPENWEBUI_ROOTFS`, `OPENWEBUI_UPPER`, `OPENWEBUI_WORK`, `OPENWEBUI_DATA`,
-`OPENWEBUI_LOWERDIR_FILE`, `OPENWEBUI_PORT`, `OPENAI_API_BASE_URL` and `API_KEY`.
+`OPENWEBUI_LOWERDIR_FILE`, `OPENWEBUI_PORT`, `OPENAI_API_BASE_URL` and `API_KEY`. When Open WebUI is
+accessed through multiple addresses (for example LAN and VPN), set `WEBUI_TRUSTED_ORIGINS` to a
+semicolon-separated exact origin list such as
+`http://192.168.100.214:3000;http://10.250.100.214:3000`; the launcher patches Open WebUI's same-origin
+check to accept those origins.
 
 ---
 

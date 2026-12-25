@@ -4,6 +4,8 @@
 # It runs the exact official Open WebUI image rootfs via overlayfs + chroot.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 ROOTFS="${OPENWEBUI_ROOTFS:-/models/openwebui-rootfs}"
 UPPER="${OPENWEBUI_UPPER:-/models/openwebui-upper}"
 WORK="${OPENWEBUI_WORK:-/models/openwebui-work}"
@@ -42,7 +44,16 @@ mkdir -p "${ROOTFS}/app/backend/data"
 mount --bind "${DATA}" "${ROOTFS}/app/backend/data"
 
 WEBUI_URL_VALUE="${WEBUI_URL:-http://localhost:${PORT}}"
+WEBUI_TRUSTED_ORIGINS_VALUE="${WEBUI_TRUSTED_ORIGINS:-${WEBUI_URL_VALUE};http://127.0.0.1:${PORT};http://localhost:${PORT}}"
 SECRET="${WEBUI_SECRET_KEY:-local-openwebui-secret-change-me}"
+
+# Upstream Open WebUI checks same-origin against a single webui.url.  Allow an
+# explicit semicolon-separated list so LAN and VPN addresses can both log in.
+# The patch lands in the persistent upper overlay.
+if [[ -f "${ROOTFS}/app/backend/open_webui/utils/sessions.py" ]]; then
+  python3 "${SCRIPT_DIR}/patch_openwebui_origins.py" \
+    "${ROOTFS}/app/backend/open_webui/utils/sessions.py"
+fi
 
 exec /usr/sbin/chroot "${ROOTFS}" /usr/bin/env -i \
   PATH=/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
@@ -59,6 +70,7 @@ exec /usr/sbin/chroot "${ROOTFS}" /usr/bin/env -i \
   ENABLE_OLLAMA_API=false \
   ENABLE_OPENAI_API=true \
   WEBUI_URL="${WEBUI_URL_VALUE}" \
+  WEBUI_TRUSTED_ORIGINS="${WEBUI_TRUSTED_ORIGINS_VALUE}" \
   WEBUI_SECRET_KEY="${SECRET}" \
   SCARF_NO_ANALYTICS=true \
   DO_NOT_TRACK=true \
