@@ -24,9 +24,10 @@ API_MODEL_ID="${API_MODEL_ID:-qwen4-35b-a3b}"
 API_MAX_SEQ="${API_MAX_SEQ:-131072}"
 API_CORS_ORIGIN="${API_CORS_ORIGIN:-*}"
 API_DEFAULT_MAX_TOKENS="${API_DEFAULT_MAX_TOKENS:-16384}"
-API_DEFAULT_TEMPERATURE="${API_DEFAULT_TEMPERATURE:-0.7}"
+API_DEFAULT_TEMPERATURE="${API_DEFAULT_TEMPERATURE:-0.25}"
+API_THINK_TEMPERATURE="${API_THINK_TEMPERATURE:-0.45}"
 API_THINK_BUDGET="${API_THINK_BUDGET:-512}"
-API_SYSTEM_PROMPT="${API_SYSTEM_PROMPT:-You are a helpful, concise assistant. Always reply in the same language as the user.}"
+API_SYSTEM_PROMPT="${API_SYSTEM_PROMPT:-You are a helpful, concise assistant. Reply directly in the same language as the user. Output only the final answer; never write internal reasoning, planning, or meta-commentary.}"
 THREADS="${THREADS:-4}"
 
 if [[ ! -x "${CLI_BIN}" ]]; then
@@ -60,5 +61,6 @@ exec python3 "${SERVER_PY}" \
   --default-max-tokens "${API_DEFAULT_MAX_TOKENS}" \
   --think-budget "${API_THINK_BUDGET}" \
   --default-temperature "${API_DEFAULT_TEMPERATURE}" \
+  --think-temperature "${API_THINK_TEMPERATURE}" \
   --system-prompt "${API_SYSTEM_PROMPT}" \
   "$@"

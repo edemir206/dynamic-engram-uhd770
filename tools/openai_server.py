@@ -32,8 +32,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are a helpful, concise assistant. Always reply in the same language "
-    "as the user."
+    "You are a helpful, concise assistant. Reply directly in the same language "
+    "as the user. Output only the final answer; never write internal reasoning, "
+    "planning, or meta-commentary."
 )
 
 THINK_OPEN = chr(60) + "think" + chr(62)
@@ -760,6 +761,7 @@ class OpenAIAdapter:
         self.model_id = args.model_id
         self.default_max_tokens = max(1, args.default_max_tokens)
         self.default_temperature = args.default_temperature
+        self.think_temperature = getattr(args, "think_temperature", 0.45)
         self.default_no_think = not args.think
         self.default_think_budget = max(0, min(8192, int(getattr(args, "think_budget", 512))))
         self.no_think = self.default_no_think
@@ -1152,18 +1154,27 @@ class OpenAIAdapter:
 
     @staticmethod
     def _looks_like_loop(text: str) -> bool:
-        """Detect runaway repetition such as restarting a code block many times."""
-        if len(text) < 512:
+        """Detect runaway repetition without flagging normal repeated code/HTML."""
+        if len(text) < 2048:
+            return False
+        lines = [raw.strip() for raw in text.splitlines() if len(raw.strip()) >= 12]
+        if len(lines) < 12:
             return False
         counts: dict[str, int] = {}
-        for raw in text.splitlines():
-            line = raw.strip()
-            if len(line) < 6:
-                continue
-            count = counts.get(line, 0) + 1
-            counts[line] = count
-            if count >= 7:
+        for line in lines:
+            counts[line] = counts.get(line, 0) + 1
+        total_chars = sum(len(line) for line in lines)
+        for line, count in counts.items():
+            # Valid HTML/JS can repeat a line several times; only treat it as a
+            # loop when one long line accounts for a large share of the reply.
+            if count >= 6 and len(line) * count >= total_chars * 0.30:
                 return True
+        tail = text[-6000:]
+        for size in (160, 320):
+            if len(tail) >= size * 4:
+                chunk = tail[-size:]
+                if tail.count(chunk) >= 4:
+                    return True
         return False
 
     def _abort_generation(self) -> None:
@@ -1266,11 +1277,13 @@ class OpenAIAdapter:
                 if not isinstance(reasoning, str):
                     reasoning = ""
                 content_text = content.strip() if isinstance(content, str) else ""
-                out += "<|im_start|>assistant\n<think>"
+                out += "<|im_start|>assistant\n"
+                # Compact empty think block matches the model's training examples;
+                # padded newlines make no-think requests leak planning text.
                 if effort == "off" and not reasoning:
-                    out += "</think>"
+                    out += "<think></think>"
                 else:
-                    out += reasoning + "</think>"
+                    out += "<think>" + reasoning + "</think>"
                 out += content_text
                 for tc in msg.get("tool_calls") or []:
                     fn = tc.get("function", {}) if isinstance(tc, dict) else {}
@@ -1454,7 +1467,9 @@ class OpenAIAdapter:
 
             req_temp = body.get("temperature")
             if req_temp is None:
-                temperature = self.default_temperature
+                # Match upstream chat_dynamic.sh defaults: lower temperature for
+                # direct no-think answers, slightly higher with reasoning enabled.
+                temperature = self.think_temperature if not no_think else self.default_temperature
             else:
                 try:
                     temperature = float(req_temp)
@@ -2312,7 +2327,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hot-experts", type=int, default=None)
     p.add_argument("--default-max-tokens", type=int, default=int(os.environ.get("API_DEFAULT_MAX_TOKENS", "16384")))
     p.add_argument("--think-budget", type=int, default=int(os.environ.get("API_THINK_BUDGET", "512")))
-    p.add_argument("--default-temperature", type=float, default=float(os.environ.get("API_DEFAULT_TEMPERATURE", "0.7")))
+    p.add_argument("--default-temperature", type=float, default=float(os.environ.get("API_NO_THINK_TEMPERATURE", os.environ.get("API_DEFAULT_TEMPERATURE", "0.25"))))
+    p.add_argument("--think-temperature", type=float, default=float(os.environ.get("API_THINK_TEMPERATURE", "0.45")))
     p.add_argument("--repeat-penalty", type=float, default=float(os.environ.get("API_REPEAT_PENALTY", "1.05")))
     p.add_argument("--presence-penalty", type=float, default=float(os.environ.get("API_PRESENCE_PENALTY", "0.0")))
     p.add_argument("--system-prompt", default=os.environ.get("API_SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT))

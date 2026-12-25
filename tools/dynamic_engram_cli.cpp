@@ -434,7 +434,7 @@ int main(int argc, char **argv) {
     int dflash_verify_b = 4;
     std::string cache_path = model_path + ".hybrid25.n100cache";
     std::string prompt;
-    std::string system_prompt = "You are a helpful, concise assistant. Always reply in the same language as the user.";
+    std::string system_prompt = "You are a helpful, concise assistant. Reply directly in the same language as the user. Output only the final answer; never write internal reasoning, planning, or meta-commentary.";
     bool build_cache = false, native_mode = false, chat_mode = false, json_chat = false, no_think = false;
     bool use_mtp = true, use_mtp_k2 = true, use_batch_prefill = true, use_igpu = true, use_igpu_decode = false;
     bool use_q4_hc = true, probe_teal = false, profile_dense = false, use_suffix_spec = true, use_fr_spec_draft = true;
@@ -2342,7 +2342,9 @@ int main(int argc, char **argv) {
                 }
                 if (ss >> req_think_budget) req_think_budget = std::clamp(req_think_budget, 0, 8192);
                 else req_think_budget = -1;
-                prompt += "\x3c|im_start|\x3eassistant\n";
+                prompt += "\x3c|im_start|\x3e" "assistant\n";
+                // Keep the empty think block compact: this model was trained on the
+                // compact no-think form, while padded newlines make it leak planning.
                 prompt += (req_no_think != 0) ? "\x3cthink\x3e\x3c/think\x3e" : "\x3cthink\x3e";
                 const std::vector<int32_t> req_toks = gguf.encode(prompt);
                 if (req_toks.size() > static_cast<std::size_t>(std::max(0, max_seq - 1))) {

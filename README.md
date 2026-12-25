@@ -184,7 +184,7 @@ Defaults:
 | API key | `local-dev-key` in the launcher if `API_KEY` is unset; **set your own** |
 | Context | `131072` tokens (`API_MAX_SEQ`) |
 | Default max response | `16384` tokens (`API_DEFAULT_MAX_TOKENS`) |
-| Default temperature | `0.7` (`API_DEFAULT_TEMPERATURE`); upstream's `chat_dynamic.sh` uses `0.25` for no-think and `0.45` with thinking |
+| Default temperature | `0.25` no-think (`API_DEFAULT_TEMPERATURE` / `API_NO_THINK_TEMPERATURE`) and `0.45` with thinking (`API_THINK_TEMPERATURE`), matching upstream `chat_dynamic.sh` |
 | Repeat penalty | `1.05` (`API_REPEAT_PENALTY`) |
 | Presence penalty | `0.0` (`API_PRESENCE_PENALTY`) |
 | Threads | `4` (`THREADS`) |
@@ -378,7 +378,8 @@ API launcher (`ui/start_openai_api.sh` / `tools/openai_server.py`):
 | `API_MODEL_ID` | `qwen4-35b-a3b` | Base model id |
 | `API_MAX_SEQ` | `131072` | Context window tokens |
 | `API_DEFAULT_MAX_TOKENS` | `16384` | Default max response tokens |
-| `API_DEFAULT_TEMPERATURE` | `0.7` | Default temperature |
+| `API_DEFAULT_TEMPERATURE` | `0.25` | Default temperature for no-think requests (`API_NO_THINK_TEMPERATURE` is also accepted) |
+| `API_THINK_TEMPERATURE` | `0.45` | Default temperature for requests with thinking enabled |
 | `API_REPEAT_PENALTY` | `1.05` | Default repeat penalty passed to the CLI |
 | `API_PRESENCE_PENALTY` | `0.0` | Default presence penalty passed to the CLI |
 | `API_THINK_BUDGET` | `512` | Default reasoning budget when `--think` is enabled |
