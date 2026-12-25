@@ -141,7 +141,7 @@ through `POST /v1/messages`, including streaming.
 ### 4.4 Thinking levels, response limit and tool calling
 
 - Default response limit: **16384 tokens** (`API_DEFAULT_MAX_TOKENS=16384`), configurable; `API_MAX_SEQ=131072`.
-- Thinking aliases: `qwen4-35b-a3b` / `-think-off` (no reasoning), `-think-low` (256-token budget), `-think-medium` (1024), `-think-high` (4096); `reasoning_effort` can override per request (`off/low/medium/high/max`).
+- Thinking aliases: `qwen4-35b-a3b` / `-think-off` (no reasoning), `-think-low` (256-token budget), `-think-high` (4096), `-think-xhigh` (8192); `reasoning_effort` can override per request (`off/low/high/xhigh`, matching the GGUF chat template).
 - OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` tool calling verified non-stream and streaming:
   - Qwen4 `<tool_call><function=...><parameter=...>` template plus special-token recognition for `<tool_call>` / `</tool_call>` / `<tool_response>` / `</tool_response>`.
   - Tool results continue through an incremental `CONT_B64` state path.

@@ -25,7 +25,7 @@
 - **Anthropic-compatible API for Claude Code** — `POST /v1/messages`, `POST /v1/messages/count_tokens`, streaming `content_block_*` events, `tool_use` / `tool_result`, and automatic stripping of Claude Code's volatile `x-anthropic-billing-header`.
 - **Tool / function calling** — OpenAI `tools` + `tool_calls` and Anthropic `tools` + `tool_use` are mapped into the Qwen4 chat template, with streaming deltas/events and incremental continuation after tool results.
 - **Persistent prompt-prefix cache** — caches the exact system/tools prefix to disk so new OpenCode/Claude Code conversations only prefill the new user/tool suffix. Includes a pre-tail checkpoint and learned shared anchors for changing dates/cwd blocks.
-- **Thinking levels** — no-think default plus low/medium/high/max reasoning budgets, exposed as model aliases and OpenAI `reasoning_effort`; reasoning is streamed separately in `reasoning_content`.
+- **Thinking levels** — no-think default plus the model's official `low`/`high`/`xhigh` reasoning efforts, exposed as model aliases and OpenAI `reasoning_effort`; reasoning is streamed separately in `reasoning_content`.
 - **Open WebUI ready** — Docker Compose launcher, host-network guidance, and an optional overlayfs/chroot fallback for LXC/Proxmox hosts where Docker cannot create child mount namespaces.
 - **Zero external runtime dependencies for the engine** — C++20 + OpenMP + pthreads + optional `dlopen` Vulkan; the HTTP adapter uses Python 3 standard library only.
 
@@ -307,7 +307,8 @@ OpenCode's OpenAI-compatible provider:
       "models": {
         "qwen4-35b-a3b": { "name": "Qwen4-35B-A3B (no-think)" },
         "qwen4-35b-a3b-think-low": { "name": "Qwen4-35B-A3B (think low)" },
-        "qwen4-35b-a3b-think-medium": { "name": "Qwen4-35B-A3B (think medium)" }
+        "qwen4-35b-a3b-think-high": { "name": "Qwen4-35B-A3B (think high)" },
+        "qwen4-35b-a3b-think-xhigh": { "name": "Qwen4-35B-A3B (think xhigh)" }
       }
     }
   }
@@ -322,15 +323,18 @@ Check your OpenCode version's config schema if it differs; the endpoint and mode
 |---|---|---:|
 | `qwen4-35b-a3b` / `qwen4-35b-a3b-think-off` | `off` | disabled |
 | `qwen4-35b-a3b-think-low` | `low` | 256 tokens |
-| `qwen4-35b-a3b-think-medium` | `medium` | 1024 tokens |
-| `qwen4-35b-a3b-think-high` | `high` / `max` | 4096 / 8192 tokens |
+| `qwen4-35b-a3b-think-high` | `high` | 4096 tokens |
+| `qwen4-35b-a3b-think-xhigh` | `xhigh` | 8192 tokens |
 
-`reasoning_effort` overrides the model alias per request. Reasoning is streamed separately from the final
-answer in OpenAI `reasoning_content` (and shown by Open WebUI); the Anthropic path uses reasoning internally
-and emits the final text/tool blocks. Thinking tokens consume the response token budget.
+These are the exact reasoning-effort values accepted by the model's GGUF chat template
+(`off`, `low`, `high`, `xhigh`); there is no `medium` level. `reasoning_effort` overrides the model alias
+per request, and unknown `-think-*` aliases or unsupported effort names are rejected with HTTP 400.
+Reasoning is streamed separately from the final answer in OpenAI `reasoning_content` (and shown by Open
+WebUI); the Anthropic path uses reasoning internally and emits the final text/tool blocks. Thinking tokens
+consume the response token budget.
 
 For long single-file code generation, `think-off` or `think-low` with temperature `0.2–0.4` is more stable
-than `think-high`.
+than `think-high` or `think-xhigh`.
 
 ### Tool / function calling
 

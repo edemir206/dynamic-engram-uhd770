@@ -40,11 +40,12 @@ DEFAULT_SYSTEM_PROMPT = (
 THINK_OPEN = chr(60) + "think" + chr(62)
 THINK_CLOSE = chr(60) + "/think" + chr(62)
 THINK_OFF_LEVELS = {"off", "none", "minimal", "disabled", "false"}
+# Official Qwen4 reasoning_effort values from the GGUF chat template:
+# off, low, high, xhigh.  The adapter maps the named levels to token caps.
 THINK_LEVELS = {
     "low": 256,
-    "medium": 1024,
     "high": 4096,
-    "max": 8192,
+    "xhigh": 8192,
 }
 ANTHROPIC_BILLING_MARKER = "x-anthropic-billing-header:"
 
@@ -756,6 +757,15 @@ def repair_tool_arguments(
 
 
 class OpenAIAdapter:
+    def _build_model_aliases(self) -> dict[str, Optional[int]]:
+        return {
+            self.model_id: (None if self.default_no_think else self.default_think_budget),
+            self.model_id + "-think-off": None,
+            self.model_id + "-think-low": THINK_LEVELS["low"],
+            self.model_id + "-think-high": THINK_LEVELS["high"],
+            self.model_id + "-think-xhigh": THINK_LEVELS["xhigh"],
+        }
+
     def __init__(self, args: argparse.Namespace):
         self.args = args
         self.model_id = args.model_id
@@ -765,13 +775,7 @@ class OpenAIAdapter:
         self.default_no_think = not args.think
         self.default_think_budget = max(0, min(8192, int(getattr(args, "think_budget", 512))))
         self.no_think = self.default_no_think
-        self.model_aliases: dict[str, Optional[int]] = {
-            self.model_id: (None if self.default_no_think else self.default_think_budget),
-            self.model_id + "-think-off": None,
-            self.model_id + "-think-low": THINK_LEVELS["low"],
-            self.model_id + "-think-medium": THINK_LEVELS["medium"],
-            self.model_id + "-think-high": THINK_LEVELS["high"],
-        }
+        self.model_aliases = self._build_model_aliases()
         self.system_prompt = args.system_prompt
         self.max_seq = max(2, args.max_seq)
         self.request_lock = threading.Lock()
@@ -1147,7 +1151,7 @@ class OpenAIAdapter:
                 if isinstance(budget, (int, float)) and budget > 0:
                     internal["reasoning_effort"] = str(min(8192, int(budget)))
                 else:
-                    internal["reasoning_effort"] = "medium"
+                    internal["reasoning_effort"] = "high"
             elif ttyp in ("disabled", "off"):
                 internal["reasoning_effort"] = "off"
         return internal
@@ -1195,6 +1199,12 @@ class OpenAIAdapter:
             else:
                 no_think = False
                 budget = int(alias_budget)
+        elif req_model.startswith(self.model_id + "-think-"):
+            raise ModelError(
+                f"unknown thinking model alias {req_model!r}; use "
+                f"{self.model_id}-think-off, -think-low, -think-high or -think-xhigh",
+                400,
+            )
         effort = body.get("reasoning_effort")
         if effort is not None:
             key = str(effort).strip().lower()
@@ -1210,7 +1220,7 @@ class OpenAIAdapter:
                 budget = max(0, min(8192, int(key)))
             else:
                 raise ModelError(
-                    f"unsupported reasoning_effort {effort!r}; use off, low, medium, high or max",
+                    f"unsupported reasoning_effort {effort!r}; use off, low, high or xhigh",
                     400,
                 )
         return no_think, max(0, min(8192, int(budget)))
